@@ -9,22 +9,27 @@ set -Eeuo pipefail
 # ==================== 实验配置 ====================
 SCENE="ConstructionSite"        # 场景名称，与 *_Launch.py 对应
 TASK="cabling winches"          # 支持带空格的类别，如 "water tower"
+TASK_TYPE=""                    # 留空自动判断 I/II；III 需同时填写 NEXT_TASK
+NEXT_TASK=""                    # III 类第二个类别；如 TASK="cabling winches", NEXT_TASK="biotoilet"
+EXPERIMENT_TYPE="single_run"    # single_run / ablation；对比请使用独立 run_raven_comparison.sh
+VARIANT=""                      # 消融配置标签；仅记录，模块启停仍以实际算法配置为准
+REPEAT_INDEX=1                  # 同一任务的第几次重复；不会自动运行下一次
 USE_LVLM=true
 LOW_VRAM=false                    # 节省观察窗口显存；不显示 Isaac 主窗口
-DISABLE_MACVO=true               # 当前仿真控制链路未使用的 MACVO
-KEEP_RANDOM_WALK=false           # 通常关闭，避免与 RayFronts 竞争全局路径
+DISABLE_MACVO=false              # 作者默认：启动 MACVO
+KEEP_RANDOM_WALK=true            # 作者默认：启动随机规划器，由原 Global Plan 流程启用
 AUTO_TAKEOFF=true
 AUTO_PLAN=true
 
 ENABLE_EVALUATION=true
 EPISODE_SECONDS=600              # 导航确认后的仿真秒数
 GOAL_RADIUS=6                    # 真实目标包围盒评分半径；本地验证配置，非论文公布值
-WAYPOINT_RADIUS=5                # 体素导航候选的航点到达阈值；与评分半径独立
+WAYPOINT_RADIUS=3                # 作者原版体素导航阈值；保持原算法，独立于评分半径
 
 ENABLE_VRAM_PROTECTION=false      # true 开启显存保护；false 关闭；仅在 ENABLE_EVALUATION=true 时生效
 MIN_FREE_VRAM=512                # 开启保护时的空闲显存阈值（MiB）；持续低于阈值触发退出
 
-EPISODE_WALL_TIMEOUT=3600        # 导航开始后的现实时间保护上限（秒）
+EPISODE_WALL_TIMEOUT=10800       # 导航开始后的现实时间保护上限（3 小时）；与仿真预算独立
 DATA_TIMEOUT=60                 # 关键数据中断保护（现实秒）
 AUTO_TIMEOUT=900                # 自动启动各等待阶段的超时（现实秒）
 
@@ -49,6 +54,18 @@ fi
 
 # An imported bundle uses the same scene/parameters with local asset addresses.
 # The importer writes READY only after its offline build/model checks pass.
+# Resolve CLI scene overrides before checking files and selecting offline assets.
+scene_arguments=("$@")
+for ((scene_index=0; scene_index<${#scene_arguments[@]}; scene_index++)); do
+    case "${scene_arguments[scene_index]}" in
+        --env)
+            ((scene_index + 1 < ${#scene_arguments[@]})) || { echo '--env 缺少场景名' >&2; exit 2; }
+            SCENE="${scene_arguments[scene_index+1]}"
+            ;;
+        --env=*) SCENE="${scene_arguments[scene_index]#--env=}" ;;
+    esac
+done
+[[ "$SCENE" =~ ^[A-Za-z0-9_]+$ ]] || { echo '无效场景名' >&2; exit 2; }
 offline_dir="$RAVEN_ROOT/AirStack/scenes/$SCENE/.raven-offline"
 if [[ -f "$offline_dir/READY" ]]; then
     export RAVEN_OFFLINE=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1
@@ -80,30 +97,91 @@ check_environment() (
     fi
     echo '[检查通过] Isaac Sim 6.0 镜像、GPU、Docker 权限、SSH 显示工具及当前场景齐备。'
 )
-if [[ ${1:-} == --check ]]; then check_environment; exit; fi
-# --dry-run/--help 保持纯预览，不能启动 X server、容器或下载。
-preview=false
-for argument in "$@"; do
-    [[ $argument != --dry-run && $argument != --help && $argument != -h ]] || preview=true
-done
-if [[ $preview == false ]]; then
-    check_environment
-    # SSH 无桌面时给现有 RViz/RQT 提供虚拟 X 显示；算法及实验参数不变。
-    if [[ -z ${DISPLAY:-} ]] || ! xdpyinfo >/dev/null 2>&1; then
+select_remote_display() {
+    # Root SSH launches use the checkout owner's desktop, never another user's.
+    local selected remote_display remote_auth
+    selected=$(python3 - "$RAVEN_ROOT" <<'PYDISPLAY'
+import os, pathlib, pwd, re, subprocess, sys
+
+def run(*args):
+    return subprocess.run(args, check=True, capture_output=True, text=True, timeout=5).stdout
+
+try:
+    uid = pathlib.Path(sys.argv[1]).stat().st_uid if os.geteuid() == 0 else os.getuid()
+    account = pwd.getpwuid(uid)
+    sessions = [line.split()[0] for line in run('loginctl', 'list-sessions', '--no-legend').splitlines()
+                if len(line.split()) >= 2 and line.split()[1] == str(uid)]
+    displays = set()
+    if sessions:
+        details = run('loginctl', 'show-session', *sessions,
+                      '-p', 'Service', '-p', 'Display', '-p', 'State')
+        for block in details.strip().split('\n\n'):
+            props = dict(line.split('=', 1) for line in block.splitlines() if '=' in line)
+            display = props.get('Display', '')
+            if (props.get('Service') == 'xrdp-sesman' and props.get('State') in ('active', 'online')
+                    and re.fullmatch(r':\d+(?:\.\d+)?', display)):
+                displays.add(display)
+    if len(displays) > 1:
+        print('[显示] 当前用户有多个远程桌面，请在目标桌面内启动，或明确设置 DISPLAY 和 XAUTHORITY。', file=sys.stderr)
+        sys.exit(2)
+    if not displays:
+        sys.exit(1)
+    authority = pathlib.Path(account.pw_dir) / '.Xauthority'
+    if not os.access(authority, os.R_OK):
+        sys.exit(1)
+    print(next(iter(displays)) + '\t' + str(authority))
+except (OSError, KeyError, subprocess.SubprocessError):
+    sys.exit(1)
+PYDISPLAY
+    ) || return $?
+    IFS=$'\t' read -r remote_display remote_auth <<< "$selected"
+    DISPLAY="$remote_display" XAUTHORITY="$remote_auth" timeout 5 xdpyinfo >/dev/null 2>&1 || return 1
+    export DISPLAY="$remote_display" XAUTHORITY="$remote_auth"
+    printf '[显示] 自动连接远程桌面 DISPLAY=%s\n' "$DISPLAY"
+}
+
+ensure_display() {
+    local entry="$1"
+    shift
+    local display_status xauth_entries display_cache display_auth
+    if [[ -z ${DISPLAY:-} ]] || ! timeout 5 xdpyinfo >/dev/null 2>&1; then
+        if select_remote_display; then
+            :
+        else
+            display_status=$?
+            [[ $display_status != 2 ]] || exit 2
+        fi
+    fi
+    # Preserve headless use when no accessible desktop is logged in.
+    if [[ -z ${DISPLAY:-} ]] || ! timeout 5 xdpyinfo >/dev/null 2>&1; then
         [[ ${RAVEN_XVFB_ACTIVE:-0} != 1 ]] || { echo '虚拟显示启动失败' >&2; exit 1; }
+        echo '[显示] 未找到可用桌面，使用不可见的虚拟显示；需要观察窗口时，请先打开远程桌面再启动实验。'
         export RAVEN_XVFB_ACTIVE=1
-        exec xvfb-run -a -s '-screen 0 1920x1080x24 -nolisten tcp' bash "$0" "$@"
+        exec xvfb-run -a -s '-screen 0 1920x1080x24 -nolisten tcp' bash "$entry" "$@"
     fi
-    if [[ ${RAVEN_XVFB_ACTIVE:-0} == 1 ]]; then
-        # Xvfb's hostname-specific cookie must also authorize Docker hostnames.
-        xauth_entries=$(xauth -f "$XAUTHORITY" nlist "$DISPLAY")
-        printf '%s\n' "$xauth_entries" | sed 's/^..../ffff/' | xauth -f "$XAUTHORITY" nmerge -
+    # Authorize Docker hostnames without changing the desktop owner's cookie file.
+    xauth_entries=$(xauth -f "${XAUTHORITY:-$HOME/.Xauthority}" nlist "$DISPLAY" 2>/dev/null) || xauth_entries=''
+    if [[ -n "$xauth_entries" ]]; then
+        display_cache="${XDG_CACHE_HOME:-$HOME/.cache}/raven/display"
+        mkdir -p -- "$display_cache"
+        display_auth=$(mktemp "$display_cache/Xauthority.XXXXXX")
+        if ! printf '%s\n' "$xauth_entries" | sed 's/^..../ffff/' | xauth -f "$display_auth" nmerge -; then
+            rm -f -- "$display_auth"
+            echo '容器显示授权准备失败' >&2
+            exit 1
+        fi
+        export XAUTHORITY="$display_auth"
     fi
-fi
+    printf '[显示] 本轮窗口使用 DISPLAY=%s\n' "$DISPLAY"
+}
 
 args=(--env "$SCENE" --task "$TASK" --waypoint-radius "$WAYPOINT_RADIUS"
+    --experiment-type "$EXPERIMENT_TYPE" --repeat-index "$REPEAT_INDEX"
     --episode-wall-timeout "$EPISODE_WALL_TIMEOUT"
     --data-timeout "$DATA_TIMEOUT" --auto-timeout "$AUTO_TIMEOUT")
+[[ -z "$TASK_TYPE" ]] || args+=(--task-type "$TASK_TYPE")
+[[ -z "$NEXT_TASK" ]] || args+=(--next-task "$NEXT_TASK")
+[[ -z "$VARIANT" ]] || args+=(--variant "$VARIANT")
 
 add_switch() {
     local name="$1" flag="$2"
@@ -116,7 +194,11 @@ add_switch() {
 add_switch USE_LVLM --lvlm
 add_switch LOW_VRAM --low-vram
 add_switch DISABLE_MACVO --disable-macvo
-add_switch KEEP_RANDOM_WALK --keep-random-walk
+case "$KEEP_RANDOM_WALK" in
+    true) args+=(--keep-random-walk) ;;
+    false) args+=(--disable-random-walk) ;;
+    *) printf 'KEEP_RANDOM_WALK 必须是 true 或 false\n' >&2; exit 1 ;;
+esac
 add_switch AUTO_TAKEOFF --auto-takeoff
 add_switch AUTO_PLAN --auto-plan
 add_switch RESTART_EXISTING --restart
@@ -132,7 +214,21 @@ case "$ENABLE_EVALUATION" in
     *) printf 'ENABLE_EVALUATION 必须是 true 或 false\n' >&2; exit 1 ;;
 esac
 if [[ -n "$LOG_DIR" ]]; then args+=(--log-dir "$LOG_DIR"); fi
-args+=("${POSE_ARGS[@]}" "$@")
+args+=("${POSE_ARGS[@]}")
+
+# 对比入口只读取这一份配置与公共函数；不启动任何服务。
+if [[ ${1:-} == --source-config && ${BASH_SOURCE[0]} != "$0" ]]; then return 0; fi
+if [[ ${1:-} == --check ]]; then check_environment; exit; fi
+# --dry-run/--help 保持纯预览，不能启动 X server、容器或下载。
+preview=false
+for argument in "$@"; do
+    [[ $argument != --dry-run && $argument != --help && $argument != -h ]] || preview=true
+done
+if [[ $preview == false ]]; then
+    check_environment
+    ensure_display "$0" "$@"
+fi
+args+=("$@")
 
 printf '[启动命令] '; printf '%q ' python3 -u "$LAUNCHER" "${args[@]}"; printf '\n'
 exec python3 -u "$LAUNCHER" "${args[@]}"

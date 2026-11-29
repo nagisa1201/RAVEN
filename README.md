@@ -1,5 +1,18 @@
 > **Fork 使用说明：** 本仓库保存本地 RAVEN 复现实验改动。统一构建、带参启动、与原仓库的差异及已知限制见 [LOCAL_CHANGES.md](LOCAL_CHANGES.md)。以下保留原项目 README 与作者信息。
 
+批量消融入口是仓库根目录的 `run_batch.py`。编辑文件顶部的选择参数，或使用命令行：
+
+```bash
+# 只预览：一个任务、三个已检查起点、四种消融，共 12 轮。
+python3 run_batch.py --scenes RetroNeighborhood --tasks house --preview
+# 确认旧实验已结束后，去掉 --preview 开始；无需 sudo。
+python3 run_batch.py --scenes RetroNeighborhood --tasks house
+```
+
+`--starts P1` 只选一个起点；`--variants full` 只选完整 RAVEN；`--all` 才选择完整 336 轮计划。`--task-types II --tasks 'orange towercrane, forklift' --scenes ConstructionSite` 选择多类别任务。默认保留 Isaac 和 RViz 窗口，`--headless` 只关闭 Isaac 观察窗口。每轮保留 MACVO、随机游走及公共模块，只切换所选消融行为。起点配置及其场景哈希已包含在脚本中，不依赖外部 `.cache` 脚本。默认结果在 `~/raven-experiments/`；预算与评分是本地实验设置，详细限制见改动说明。
+
+代码维护顺序：本机修改和提交 → 推送 `nagisa1201` 对应仓库 → 服务器 `git pull --ff-only` 并更新子模块。纯内网服务器可接收从已推送提交导出的 Git bundle，再用 `git pull --ff-only /临时路径/repo.bundle 分支名` 导入同一历史；不直接覆盖工作区源码。场景、模型、镜像与实验数据不提交 Git。
+
 <p align="center">
 <h1 align="center">RAVEN: Resilient Aerial Navigation via Open-Set Semantic Memory and Behavior Adaptation</h1>
 <h3 class="is-size-5 has-text-weight-bold" style="color: orange;" align="center">

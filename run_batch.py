@@ -1,0 +1,583 @@
+#!/usr/bin/env python3
+"""Versioned ablation runner; edit the selection below or use --help.
+
+No algorithm implementation lives here. Each episode starts the existing launcher.
+Start poses are local geometry-checked positions, not author-published coordinates.
+Results stay outside the repository. --preview never starts Docker or writes results.
+"""
+import argparse
+import csv
+import datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+import shlex
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+import math
+
+# ==================== 用户配置：默认 12 轮 ====================
+# 本批次要运行的实验
+SELECT_SCENES = ['RetroNeighborhood']
+SELECT_TASK_TYPES = ['I']
+
+SELECT_TASKS = {
+    'RetroNeighborhood': ['house'],
+}
+
+SELECT_STARTS = ['P1', 'P2', 'P3']
+SELECT_VARIANTS = ['full', 'voxel', 'ray', 'voxel-ray']
+
+SEED = 17
+EPISODE_SECONDS = 1800
+EPISODE_WALL_TIMEOUT = 21600
+HEADLESS = False  # False: server 桌面显示 Isaac 和 RViz；True: 只保留 RViz
+# ============================================================
+
+tasks = {
+    'ConstructionSite': ['blue tarp', 'orange towercrane', 'cabling winches', 'biotoilet'],
+    'FireAcademy': ['water tower', 'radio tower', 'green container', 'fuel tank'],
+    'RetroNeighborhood': ['blue container', 'bus stop', 'yellow car', 'house'],
+    'AbandonedFactory': ['white silo', 'water tower', 'pipe', 'building'],
+}
+tasks_ii = {
+    'ConstructionSite': ['orange towercrane, forklift', 'construction lift, asphalt roller', 'blue tarp, biotoilet, yellow towercrane'],
+    'FireAcademy': ['water tower, fuel tank', 'radio tower, blue container', 'red container, water tower'],
+    'RetroNeighborhood': ['bus stop, blue container', 'red container, yellow car, billboard', 'tunnel, blue container, red car'],
+    'AbandonedFactory': ['water tower, pipe', 'white silo, building', 'building, pipe'],
+}
+variants = ['full', 'voxel', 'ray', 'voxel-ray']
+
+# 已检查起点与来源哈希；不依赖 ~/.cache/raven/ablation-type-I-prep。
+START_CHECKS = {'ConstructionSite': {'scene': 'ConstructionSite',
+                      'passed': True,
+                      'validation': 'collision_geometry_only',
+                      'no_target_annotations_used': True,
+                      'no_policy_run': True,
+                      'criteria': {'grid_step_m': 5,
+                                   'grid_radius_m': 40,
+                                   'flatness_m': 0.12,
+                                   'minimum_normal_z': 0.97,
+                                   'clearance_half_width_m': 0.6,
+                                   'takeoff_column_height_m': 6,
+                                   'minimum_start_separation_m': 20},
+                      'meters_per_unit': 1.0,
+                      'colliders': 682,
+                      'starts': [{'pose': [-35, -6.5, -0.23000001192092895, 0.0, 0.0, 0.0, 1.0],
+                                  'ground_height_range_m': [-0.30000001192092896, -0.30000001192092896],
+                                  'collision_paths': ['/World/stage/stage/ConstructionSite/Land/Landscape2/Landscape2'],
+                                  'start_id': 'P1',
+                                  'provenance': 'deterministic local geometry selection; not paper-author '
+                                                'coordinates'},
+                                 {'pose': [10, -41.5, -0.23000001192092895, 0.0, 0.0, 0.0, 1.0],
+                                  'ground_height_range_m': [-0.30000001192092896, -0.30000001192092896],
+                                  'collision_paths': ['/World/stage/stage/ConstructionSite/Land/Landscape2/Landscape2'],
+                                  'start_id': 'P2',
+                                  'provenance': 'deterministic local geometry selection; not paper-author '
+                                                'coordinates'},
+                                 {'pose': [-10, 33.5, -0.23000001192092895, 0.0, 0.0, 0.0, 1.0],
+                                  'ground_height_range_m': [-0.30000001192092896, -0.30000001192092896],
+                                  'collision_paths': ['/World/stage/stage/ConstructionSite/Land/Landscape2/Landscape2'],
+                                  'start_id': 'P3',
+                                  'provenance': 'deterministic local geometry selection; not paper-author '
+                                                'coordinates'}],
+                      'report_sha256': 'f405581539bc41aa7babd07a050157eb5cc40f3920c55bc17f6bdde5bb5c60e9',
+                      'scene_usd_sha256': 'd07b04097b7f1d75f99c6a411c86c66be5aa380757ad618e41c82e607065185c'},
+ 'FireAcademy': {'scene': 'FireAcademy',
+                 'passed': True,
+                 'validation': 'collision_geometry_only',
+                 'no_target_annotations_used': True,
+                 'no_policy_run': True,
+                 'criteria': {'grid_step_m': 5,
+                              'grid_radius_m': 40,
+                              'flatness_m': 0.12,
+                              'minimum_normal_z': 0.97,
+                              'clearance_half_width_m': 0.6,
+                              'takeoff_column_height_m': 6,
+                              'minimum_start_separation_m': 20},
+                 'meters_per_unit': 1.0,
+                 'colliders': 4,
+                 'starts': [{'pose': [25.7,
+                                      11.5,
+                                      -0.40230517864227294,
+                                      0.0,
+                                      0.0,
+                                      -0.930532416857238,
+                                      0.3662095317954291],
+                             'ground_height_range_m': [-0.5539402961730957, -0.47230517864227295],
+                             'collision_paths': ['/World/stage/stage/Ds/Ds_001'],
+                             'start_id': 'P1',
+                             'provenance': 'deterministic local geometry selection; not paper-author coordinates'},
+                            {'pose': [-14.3,
+                                      -28.5,
+                                      -0.5842544364929199,
+                                      0.0,
+                                      0.0,
+                                      -0.930532416857238,
+                                      0.3662095317954291],
+                             'ground_height_range_m': [-0.7275891304016113, -0.6542544364929199],
+                             'collision_paths': ['/World/stage/stage/Ds/Ds_001'],
+                             'start_id': 'P2',
+                             'provenance': 'deterministic local geometry selection; not paper-author coordinates'},
+                            {'pose': [-9.3,
+                                      6.5,
+                                      0.5376003456115723,
+                                      0.0,
+                                      0.0,
+                                      -0.930532416857238,
+                                      0.3662095317954291],
+                             'ground_height_range_m': [0.39526277780532837, 0.46760034561157227],
+                             'collision_paths': ['/World/stage/stage/Ds/Ds_001'],
+                             'start_id': 'P3',
+                             'provenance': 'deterministic local geometry selection; not paper-author '
+                                           'coordinates'}],
+                 'report_sha256': '03196855150b710191fe655436b0af0f6483cb84dfaeeff91efaf859ca551e35',
+                 'scene_usd_sha256': '242dafc6f6315d1de9ac1f6023f1c931f11410aa27dde8345d2a45808e8db252'},
+ 'RetroNeighborhood': {'scene': 'RetroNeighborhood',
+                       'passed': True,
+                       'validation': 'collision_geometry_only',
+                       'no_target_annotations_used': True,
+                       'no_policy_run': True,
+                       'criteria': {'grid_step_m': 5,
+                                    'grid_radius_m': 40,
+                                    'flatness_m': 0.12,
+                                    'minimum_normal_z': 0.97,
+                                    'clearance_half_width_m': 0.6,
+                                    'takeoff_column_height_m': 6,
+                                    'minimum_start_separation_m': 20},
+                       'meters_per_unit': 1.0,
+                       'colliders': 4280,
+                       'starts': [{'pose': [0, 0, 0.06999999999987216, 0.0, 0.0, 0.0, 1.0],
+                                   'ground_height_range_m': [-1.2791484993619762e-13, -1.278413681339574e-13],
+                                   'collision_paths': ['/World/stage/stage/Neighborhood/Ground/SM_House_01_Lot27/SM_House_01_Lot'],
+                                   'start_id': 'P1',
+                                   'provenance': 'deterministic local geometry selection; not paper-author '
+                                                 'coordinates'},
+                                  {'pose': [40, 40, 0.06999999999987204, 0.0, 0.0, 0.0, 1.0],
+                                   'ground_height_range_m': [-1.2804179645806851e-13, -1.279683146558283e-13],
+                                   'collision_paths': ['/World/stage/stage/Neighborhood/Ground/SM_House_01_Lot68/SM_House_01_Lot'],
+                                   'start_id': 'P2',
+                                   'provenance': 'deterministic local geometry selection; not paper-author '
+                                                 'coordinates'},
+                                  {'pose': [-40, 40, 0.06999999999987204, 0.0, 0.0, 0.0, 1.0],
+                                   'ground_height_range_m': [-1.2804179645806851e-13, -1.279683146558283e-13],
+                                   'collision_paths': ['/World/stage/stage/Neighborhood/Ground/SM_House_01_Lot104/SM_House_01_Lot'],
+                                   'start_id': 'P3',
+                                   'provenance': 'deterministic local geometry selection; not paper-author '
+                                                 'coordinates'}],
+                       'report_sha256': 'f64e023eaab77a0c3090e9fa2383da2d548ede03a21409d051f19fe53f3c58c3',
+                       'scene_usd_sha256': 'c3a5beba7d15e56d9750e6f442d9ccd235ded882840ff5421b86637965979e5d'},
+ 'AbandonedFactory': {'scene': 'AbandonedFactory',
+                      'passed': True,
+                      'validation': 'collision_geometry_only',
+                      'no_target_annotations_used': True,
+                      'no_policy_run': True,
+                      'criteria': {'grid_step_m': 5,
+                                   'grid_radius_m': 40,
+                                   'flatness_m': 0.12,
+                                   'minimum_normal_z': 0.97,
+                                   'clearance_half_width_m': 0.6,
+                                   'takeoff_column_height_m': 6,
+                                   'minimum_start_separation_m': 20},
+                      'meters_per_unit': 1.0,
+                      'colliders': 108,
+                      'starts': [{'pose': [7.57, -5.5, 0.6080991101264954, 0.0, 0.0, 0.0, 1.0],
+                                  'ground_height_range_m': [0.5380990505218506, 0.5380991101264954],
+                                  'collision_paths': ['/World/stage/stage/AbandonedFactory/MergedMeshes/merged_38'],
+                                  'start_id': 'P1',
+                                  'provenance': 'deterministic local geometry selection; not paper-author '
+                                                'coordinates'},
+                                 {'pose': [-32.43, -45.5, 0.6080991101264954, 0.0, 0.0, 0.0, 1.0],
+                                  'ground_height_range_m': [0.5380990505218506, 0.5380991101264954],
+                                  'collision_paths': ['/World/stage/stage/AbandonedFactory/MergedMeshes/merged_38'],
+                                  'start_id': 'P2',
+                                  'provenance': 'deterministic local geometry selection; not paper-author '
+                                                'coordinates'},
+                                 {'pose': [-27.43, 34.5, 0.6080991101264954, 0.0, 0.0, 0.0, 1.0],
+                                  'ground_height_range_m': [0.5380991101264954, 0.5380991101264954],
+                                  'collision_paths': ['/World/stage/stage/AbandonedFactory/MergedMeshes/merged_38'],
+                                  'start_id': 'P3',
+                                  'provenance': 'deterministic local geometry selection; not paper-author '
+                                                'coordinates'}],
+                      'report_sha256': '5311512c64ca2b7eedf6ffe715b9e0b280fea95ff05cce289337873ff56facf6',
+                      'scene_usd_sha256': 'c6d12e6ca061145daf7e95169446880ccfa8ce2661572a9a92d48f7e20539e16'}}
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--root', type=Path, default=Path(__file__).resolve().parent)
+parser.add_argument('--output', type=Path, default=None, help='默认 ~/raven-experiments/ablation-时间戳')
+parser.add_argument('--scenes', nargs='+', choices=list(tasks), default=SELECT_SCENES)
+parser.add_argument('--task-types', nargs='+', choices=['I', 'II'], default=SELECT_TASK_TYPES)
+parser.add_argument('--tasks', nargs='+', help='每项任务分别加引号；多类别任务在同一引号内用逗号分隔')
+parser.add_argument('--starts', nargs='+', choices=['P1', 'P2', 'P3'], default=SELECT_STARTS)
+parser.add_argument('--variants', nargs='+', choices=variants, default=SELECT_VARIANTS)
+parser.add_argument('--all', action='store_true', help='显式选择完整 I+II、四场景、三起点、四消融共 336 轮')
+parser.add_argument('--seed', type=int, default=SEED)
+parser.add_argument('--episode-seconds', type=float, default=EPISODE_SECONDS)
+parser.add_argument('--episode-wall-timeout', type=float, default=EPISODE_WALL_TIMEOUT)
+parser.add_argument('--preview', action='store_true', help='输出完整计划；不启动或停止实验')
+parser.add_argument('--headless', action='store_true', default=HEADLESS, help='不显示 Isaac 观察窗口；保留传感器与 RViz')
+parser.add_argument('--limit-runs', type=int, help='筛选完成后，只执行前 N 轮')
+parser.add_argument('--resume-from', type=Path, help='严格检查来源；旧结果不重新标记为当前配置')
+opts = parser.parse_args()
+if opts.all:
+    if opts.tasks:
+        parser.error('--all 不能与 --tasks 同时使用')
+    opts.scenes, opts.task_types = list(tasks), ['I', 'II']
+    opts.starts, opts.variants = ['P1', 'P2', 'P3'], variants[:]
+for label, selected, allowed in [
+        ('scenes', opts.scenes, tasks), ('task-types', opts.task_types, ['I', 'II']),
+        ('starts', opts.starts, ['P1', 'P2', 'P3']), ('variants', opts.variants, variants)]:
+    if not selected or set(selected) - set(allowed) or len(selected) != len(set(selected)):
+        parser.error('--' + label + ' / SELECT_* 必须是有效且不重复的非空列表')
+for value, label in [(opts.episode_seconds, 'episode-seconds'), (opts.episode_wall_timeout, 'episode-wall-timeout')]:
+    if not math.isfinite(value) or value <= 0:
+        parser.error('--' + label + ' 必须是有限正数')
+if not 0 <= opts.seed < 2**32:
+    parser.error('--seed 必须位于 [0, 2**32)')
+root = opts.root.expanduser().resolve()
+if opts.output is None:
+    opts.output = Path.home() / 'raven-experiments' / ('ablation-' + datetime.datetime.now().strftime('%Y%m%d_%H%M%S_%f'))
+opts.output = opts.output.expanduser().resolve()
+if opts.output.is_relative_to(root):
+    parser.error('实验数据目录必须位于仓库外，避免把结果提交到 Git')
+stop_marker = opts.output.parent / ('STOP-' + opts.output.name)
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(root))
+import launch_raven_console as launch
+import raven_experiment_recorder as records
+
+# A CLI scene override uses its task catalog unless --tasks is also specified.
+selection_changed = any(a == '--scenes' or a.startswith('--scenes=') or a == '--task-types' or a.startswith('--task-types=') for a in sys.argv[1:])
+requested_tasks = {}
+for scene in opts.scenes:
+    available = []
+    for kind, catalog in [('I', tasks), ('II', tasks_ii)]:
+        if kind in opts.task_types:
+            available.extend(catalog[scene])
+    requested = opts.tasks if opts.tasks is not None else (available if opts.all or selection_changed else SELECT_TASKS.get(scene, available))
+    if not requested or set(requested) - set(available):
+        parser.error(f'{scene}: 未知任务或任务类型不匹配: {requested}; 可选: {available}')
+    requested_tasks[scene] = set(requested)
+
+behavior_classes = {
+    'full': 'VoxelBehavior,RayBehavior,LvlmBehavior,FrontierBehavior',
+    'voxel': 'VoxelBehavior,FrontierBehavior',
+    'ray': 'RayBehavior,FrontierBehavior',
+    'voxel-ray': 'VoxelBehavior,RayBehavior,FrontierBehavior',
+}
+base = subprocess.check_output(['bash', '-c',
+    'source "$1" --source-config; printf "%s\\0" "${args[@]}"',
+    'raven-batch', str(root/'run_raven_experiment.sh')]).decode().split('\0')[:-1]
+checks, plans = {}, []
+for task_type, scene_tasks in (('I', tasks), ('II', tasks_ii)):
+    if task_type not in opts.task_types:
+        continue
+    for scene, queries in scene_tasks.items():
+        if scene not in opts.scenes:
+            continue
+        queries = [q for q in queries if q in requested_tasks[scene]]
+        if not queries:
+            continue
+        report = START_CHECKS[scene]
+        assert report['passed'] and len(report['starts']) == 3, scene
+        assert report['no_target_annotations_used'] and report['no_policy_run'], scene
+        checks[scene] = report
+        for start in report['starts']:
+            if start['start_id'] not in opts.starts:
+                continue
+            index = int(start['start_id'][1:])
+            for query in queries:
+                for variant in opts.variants:
+                    task_slug = query.replace(' ', '_').replace(',', '+')
+                    run_name = f'{len(plans)+1:03d}-{task_type}-{scene}-{start["start_id"]}-{task_slug}-{variant}'
+                    overrides = ['--env', scene, '--task', query, '--task-type', task_type,
+                        '--ablation', variant, '--repeat-index', str(index), '--seed', str(opts.seed),
+                        '--episode-seconds', str(opts.episode_seconds), '--episode-wall-timeout', str(opts.episode_wall_timeout),
+                        '--log-dir', str(opts.output/run_name)]
+                    if opts.headless:
+                        overrides.append('--low-vram')
+                    for key, value in zip(('x','y','z','qx','qy','qz','qw'), start['pose']):
+                        overrides += ['--'+key, str(value)]
+                    args = launch.arguments(base+overrides)
+                    assert args.episode_seconds == opts.episode_seconds and args.episode_wall_timeout == opts.episode_wall_timeout
+                    assert args.goal_radius == 6 and args.waypoint_radius == 3
+                    assert args.auto_takeoff and args.auto_plan and args.restart
+                    assert not args.disable_macvo and args.keep_random_walk and not args.comparison and args.low_vram == opts.headless
+                    assert args.lvlm == (variant == 'full')
+                    goals, annotation, digest = records.load_goals(scene, query, args.pose)
+                    plans.append(dict(run_name=run_name, scene=scene, task=query, task_type=task_type,
+                        variant=variant, start_id=start['start_id'], repeat_index=index,
+                        pose=args.pose, seed=args.seed, target_count=len(goals),
+                        macvo_enabled=True, random_walk_enabled=True,
+                        annotation_file=annotation, annotation_sha256=digest,
+                        command=['bash', str(root/'run_raven_experiment.sh'), *overrides]))
+if not plans:
+    parser.error('没有匹配的实验，请检查选择参数')
+if opts.limit_runs is not None:
+    assert opts.limit_runs > 0
+    plans = plans[:opts.limit_runs]
+sources = ['run_batch.py', 'run_raven_experiment.sh', 'launch_raven_console.py', 'raven_experiment_recorder.py',
+    'RayFronts/rayfronts/utils.py',
+    'RayFronts/rayfronts/behavior_manager.py', 'RayFronts/run_mapping_server_rosnode.sh',
+    'RayFronts/rayfronts/behaviors/voxel_behavior.py', 'RayFronts/rayfronts/behaviors/ray_behavior.py',
+    'RayFronts/rayfronts/behaviors/frontier_behavior.py', 'RayFronts/rayfronts/behaviors/lvlm_behavior.py',
+    'RayFronts/rayfronts/mapping_server_rosnode.py', 'RayFronts/rayfronts/visualizers/ros.py',
+    'LVLM/internvl3.py', 'AirStack/.env',
+    'AirStack/robot/ros_ws/src/robot_bringup/launch/sim.launch.xml',
+    'AirStack/robot/ros_ws/src/autonomy/3_local/b_planners/droan_gl/src/gl_interface.cpp',
+    'AirStack/robot/ros_ws/src/autonomy/3_local/b_planners/droan_gl/include/droan_gl/gl_interface.hpp',
+    'AirStack/simulation/isaac-sim/extensions/PegasusSimulator/extensions/pegasus.simulator/pegasus/simulator/ogn/api/spawn_zed_camera.py',
+    'AirStack/simulation/isaac-sim/extensions/PegasusSimulator/extensions/pegasus.simulator/pegasus/simulator/logic/vehicles/vehicle.py',
+    'AirStack/simulation/isaac-sim/extensions/PegasusSimulator/extensions/pegasus.simulator/pegasus/simulator/logic/vehicles/multirotor.py',
+    *('AirStack/simulation/isaac-sim/launch_scripts/'+s+'_Launch.py' for s in checks),
+    *('RayFronts/rayfronts/annotations/'+s+'.json' for s in checks),
+    *('AirStack/scenes/'+s+'/.raven-offline/resource_status.json' for s in checks)]
+def sha(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+hashes = {name: sha(root/name) for name in sources}
+for scene, report in checks.items():
+    if records.scene_resource_status(scene).get('source_usd_sha256') != report['scene_usd_sha256']:
+        raise RuntimeError('场景资源与已检查起点版本不符: ' + scene)
+carried = {}
+previous = None
+if opts.resume_from:
+    previous_dir = opts.resume_from.resolve()
+    previous = json.loads((previous_dir/'manifest.json').read_text())
+    # Only this diagnosed infrastructure correction may differ. Never reuse
+    # results across changed policies, tasks, starts, annotations or scene assets.
+    allowed_changes = {'launch_raven_console.py', 'raven_experiment_recorder.py',
+        *('AirStack/simulation/isaac-sim/launch_scripts/'+scene+'_Launch.py' for scene in checks)}
+    for name, digest in previous['source_sha256'].items():
+        if name not in allowed_changes and hashes.get(name) != digest:
+            raise RuntimeError('Cannot carry results across changed source: '+name)
+    assert previous['starts'] == checks
+    old_plans = {p['run_name']: p for p in previous['plans']}
+    for row in json.loads((previous_dir/'summary.json').read_text()):
+        if not row.get('valid_episode'):
+            continue
+        plan = next((p for p in plans if p['run_name'] == row['run_name']), None)
+        if plan is None:
+            continue
+        assert all(old_plans[plan['run_name']][k] == plan[k] for k in
+            ('scene','task','task_type','variant','pose','seed','annotation_sha256','target_count'))
+        result_path = Path(row.get('result_file') or previous_dir/plan['run_name']/'result.json')
+        old_digest = previous.get('continuation',{}).get('result_sha256',{}).get(plan['run_name'])
+        if old_digest:
+            assert sha(result_path) == old_digest, 'Carried result was modified: '+str(result_path)
+        result = json.loads(result_path.read_text())
+        assert result.get('cleanup_ok') is True and result['status'] in ('all_goals_reached','budget_exhausted')
+        assert all(result[k] == previous[k] for k in ('episode_seconds','episode_wall_timeout_s','goal_radius_m','waypoint_radius_m'))
+        carried[plan['run_name']] = dict(row, result_file=str(result_path),
+            source_batch=row.get('source_batch',str(previous_dir)),
+            runtime_profile_id='legacy-'+result_path.parent.parent.name,
+            sensor_validation=('continuous stereo and local-planner health' if result.get('required_sensor_streams') == list(records.NAVIGATION_SENSOR_KEYS) else 'legacy: continuous stereo health was not recorded'))
+manifest = dict(created_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    experiment_type='ablation', task_types=opts.task_types, total_runs=len(plans), plans=plans,
+    starts=checks, source_sha256=hashes, runner_sha256=sha(__file__),
+    episode_seconds=opts.episode_seconds, goal_radius_m=6, waypoint_radius_m=3,
+    episode_wall_timeout_s=opts.episode_wall_timeout, data_timeout_s=60, auto_timeout_s=900,
+    paper='https://arxiv.org/html/2509.23563v1', paper_exact_reproduction=False,
+    pose_provenance='deterministic geometry selection; author coordinates unavailable',
+    pose_validation='ground and takeoff-column geometry; not a completed takeoff test',
+    task_aliases={'bio toilet':'biotoilet'},
+    scoring='Progress K/M, odometry estimate to oriented annotation box <= 6m',
+    ppl=None, collision_certified_success=None,
+    method='raven', behavior_classes=behavior_classes, seed=opts.seed,
+    macvo_enabled=True, random_walk_enabled=True,
+    scene_resources={s: records.scene_resource_status(s) for s in checks},
+    runtime_profile={'active_gpu':'auto_for_display', 'RAVEN_SIM_MULTI_GPU':'0', 'headless':opts.headless, 'isaac_cpu_limit':None, 'pegasus_cpu_io':'cached NumPy physics tensors and batched wrenches', 'physics_fabric':True, 'physics_worker_threads':0, 'planner_opengl':'NVIDIA EGL', 'observer':'RViz retained; Isaac viewport absent only with --headless'},
+    sensor_validation='Stereo readiness plus planner heartbeat; actual local trajectory messages and spatial displacement required for execution confirmation; persistent no-trajectory hover stops for review',
+    continuation=dict(previous_batch=str(opts.resume_from.resolve()) if opts.resume_from else None,
+        carried_run_names=list(carried), previous_manifest_sha256=sha(opts.resume_from/'manifest.json') if opts.resume_from else None,
+        result_sha256={name:sha(row['result_file']) for name,row in carried.items()},
+        newly_tracked_sources=sorted(set(hashes)-set(previous['source_sha256'])) if previous else [],
+        note='Carried results retain their original source and execution profile. Group statistics separate profiles; old runs are not relabeled as having used this performance fix.'),
+    budget_provenance='Local configured simulation budget and wall watchdog, not author-published values; 600-second prefix also recorded when available',
+    tasks_provenance='Paper appendix Table A.3, bio toilet annotation alias biotoilet',
+    execution='one isolated episode at a time; Type I then II; reset scene/map each episode; retain failures, continue only after verified cleanup; halt immediately on navigation review or missing execution evidence; halt on 3 other consecutive infrastructure/validation failures')
+if opts.preview:
+    print(json.dumps(manifest, ensure_ascii=False, indent=2))
+    raise SystemExit(0)
+
+for name in ('isaac-sim','airstack-robot-1','rayfronts_container','lvlm_container'):
+    check=subprocess.run(['docker','inspect','--format','{{.State.Running}}',name],capture_output=True,text=True)
+    assert check.returncode != 0 or check.stdout.strip() != 'true', 'Unexpected active experiment: '+name
+lock = launch.open_run_lock()
+opts.output.mkdir(parents=True, exist_ok=False)
+records.atomic_json(opts.output/'manifest.json', manifest)
+(opts.output/'runner_snapshot.py').write_text(Path(__file__).read_text())
+(opts.output/'batch.pid').write_text(str(os.getpid())+'\n')
+rows=[dict(run_name=p['run_name'], scene=p['scene'], task=p['task'], task_type=p['task_type'],
+    start_id=p['start_id'], variant=p['variant'], seed=opts.seed,
+    scene_resources=manifest['scene_resources'][p['scene']]['status'],
+    status='not_run', valid_episode=False, observed_behavior=None, failure_detail=None, exit_code=None, reached_count=None,
+    target_count=p['target_count'], progress=None, progress_600s=None, checkpoint_600_status=None, elapsed_sim_s=None,
+    path_length_m=None, result_file=str(opts.output/p['run_name']/'result.json')) for p in plans]
+for row in rows:
+    row.update(source_batch=str(opts.output), runtime_profile_id=opts.output.name, sensor_validation='continuous stereo and local-planner health')
+    if row['run_name'] in carried:
+        row.update(carried[row['run_name']])
+def save():
+    records.save_comparison_summary(opts.output, rows)
+    grouped={}
+    for row in rows:
+        key=(row['task_type'],row['scene'],row['variant'],row['runtime_profile_id'])
+        grouped.setdefault(key,[]).append(row)
+    group_rows=[]
+    for (kind,scene,variant,profile), group in grouped.items():
+        valid=[r for r in group if r['valid_episode']]
+        attempted=[r for r in group if r['exit_code'] is not None]
+        prefix=[r['progress_600s'] for r in valid if r['checkpoint_600_status']=='available']
+        group_rows.append(dict(task_type=kind,scene=scene,variant=variant,runtime_profile_id=profile,planned=len(group),
+            attempted=len(attempted),valid=len(valid),invalid=len(attempted)-len(valid),
+            pending=len(group)-len(attempted),
+            mean_progress_valid_only=sum(r['progress'] for r in valid)/len(valid) if valid else None,
+            mean_progress_600s_valid_only=sum(prefix)/len(prefix) if prefix else None,
+            missing_resources=manifest['scene_resources'][scene]['status'],
+            note='Invalid episodes remain explicitly reported, never converted to navigation failure or omitted from counts'))
+    records.atomic_json(opts.output/'summary_by_group.json', group_rows)
+    records.atomic_json(opts.output/'batch_status.json', dict(
+        updated_at=datetime.datetime.now(datetime.timezone.utc).isoformat(), pid=os.getpid(),
+        completed=sum(r['valid_episode'] for r in rows), attempted=sum(r['exit_code'] is not None for r in rows),
+        failed=sum(r['exit_code'] is not None and not r['valid_episode'] for r in rows), total=len(rows),
+        current_run=current, state=batch_state, error=error, stop_marker=str(stop_marker)))
+child=None
+current=None
+batch_state='running'
+error=None
+save()
+def interrupted(signum, frame):
+    raise KeyboardInterrupt
+signal.signal(signal.SIGTERM, interrupted)
+consecutive_invalid=0
+try:
+    for plan,row in zip(plans,rows):
+        if stop_marker.exists(): raise KeyboardInterrupt
+        if plan['run_name'] in carried:
+            continue
+        marker=root/'AirStack/scenes'/plan['scene']/'.raven-offline/READY'
+        scene_usd=marker.parent.parent/(plan['scene']+'_Export.usd')
+        expected=manifest['scene_resources'][plan['scene']].get('source_usd_sha256')
+        if expected and sha(scene_usd)!=expected:
+            raise RuntimeError('Scene USD changed after audited resource check: '+plan['scene'])
+        if not marker.is_file():
+            raise RuntimeError('Scene not ready; remaining episodes stay not_run: '+plan['scene'])
+        if any(sha(root/p)!=digest for p,digest in hashes.items()):
+            raise RuntimeError('Frozen source changed; refusing mixed-version experiment cohort')
+        if __import__('shutil').disk_usage(opts.output).free < 30*1024**3:
+            raise RuntimeError('Less than 30 GiB free; preserved results and stopped before next episode')
+        current=plan['run_name'];row['status']='starting';save()
+        print('[START]',current,plan['task'],flush=True)
+        env=dict(os.environ,RAVEN_CONSOLE_LOCK_FD=str(lock.fileno()),PYTHONUNBUFFERED='1',RAVEN_SIM_MULTI_GPU='0')
+        # Keep the first 128 KiB for failures before Console exists. Once started,
+        # Console owns bounded component logs and the complete telemetry stream.
+        launch_log=opts.output/(current+'.launcher.log')
+        with launch_log.open('w') as output:
+            child=subprocess.Popen(plan['command'],cwd=root,env=env,pass_fds=(lock.fileno(),),
+                stdout=subprocess.PIPE,stderr=subprocess.STDOUT,start_new_session=True)
+            def drain(pipe, target):
+                remaining=128*1024
+                for line in pipe:
+                    decoded=line.decode(errors='replace')
+                    if 'method=raven ablation=' in decoded and 'behaviors=' in decoded:
+                        row['observed_behavior']=decoded.strip()
+                    if remaining:
+                        data=line[:remaining]
+                        try:
+                            target.write(data.decode(errors='replace'));target.flush();remaining-=len(data)
+                        except (OSError,ValueError):
+                            remaining=0  # Continue draining during signal cleanup even if log was closed
+                pipe.close()
+            reader=threading.Thread(target=drain,args=(child.stdout,output),daemon=True)
+            reader.start()
+            while child.poll() is None:
+                if stop_marker.exists(): raise KeyboardInterrupt
+                try:child.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    path=Path(row['result_file'])
+                    result=json.loads(path.read_text()) if path.exists() else {}
+                    for key in ('status','reached_count','progress','elapsed_sim_s','path_length_m'):
+                        if key in result:row[key]=result[key]
+                    print('[RUNNING]',current,result.get('status','starting'),
+                          'sim=',result.get('elapsed_sim_s'),'K=',result.get('reached_count'),flush=True)
+                    save()
+            row['exit_code']=child.returncode
+            reader.join(timeout=5)
+        child=None
+        path=Path(row['result_file'])
+        result=json.loads(path.read_text()) if path.is_file() else {}
+        for key in ('status','reached_count','target_count','progress','elapsed_sim_s','path_length_m'):
+            if key in result:row[key]=result[key]
+        session_path=path.parent/'session.json'
+        session=json.loads(session_path.read_text()) if session_path.is_file() else {}
+        required=dict(scene=plan['scene'],task=plan['task'],task_type=plan['task_type'],variant=plan['variant'],
+            pose=plan['pose'],seed=opts.seed,experiment_type='ablation',comparison=False,
+            annotation_sha256=plan['annotation_sha256'],target_count=plan['target_count'],
+            episode_seconds=opts.episode_seconds,episode_wall_timeout_s=opts.episode_wall_timeout,goal_radius_m=6,waypoint_radius_m=3,
+            scene_resources=manifest['scene_resources'][plan['scene']],
+            macvo_enabled=True, random_walk_enabled=True)
+        matching=all(result.get(k)==v for k,v in required.items())
+        log=path.parent/'RAYFRONTS.log'
+        behavior='method=raven ablation='+plan['variant']+' behaviors='+behavior_classes[plan['variant']]
+        actual_behavior=behavior in (row['observed_behavior'] or '') or any(behavior in line for part in path.parent.glob('RAYFRONTS.log*') for line in part.open(errors='replace'))
+        row['valid_episode']=(row['exit_code']==0 and result.get('cleanup_ok') is True and matching and
+            actual_behavior and session.get('simulator_execution',{}).get('multi_gpu') is False and
+            result.get('required_sensor_streams') == list(records.NAVIGATION_SENSOR_KEYS) and
+            all(result.get('navigation_sensor_health',{}).get(k,{}).get('valid') for k in records.NAVIGATION_SENSOR_KEYS) and
+            result.get('navigation_execution',{}).get('confirmed') is True and
+            session.get('simulator_execution',{}).get('headless') == opts.headless and
+            'NVIDIA' in session.get('local_planner_execution',{}).get('opengl_renderer', '') and
+            result.get('status') in ('all_goals_reached','budget_exhausted') and
+            session.get('ground_truth_status')=='available' and not session.get('recording_errors') and
+            session.get('counts',{}).get('odometry',0)>0 and (path.parent/'flight_overview.png').is_file())
+        save()
+        print('[END]',current,row['status'],'valid=',row['valid_episode'],flush=True)
+        if not row['valid_episode']:
+            row['failure_detail']=result.get('detail') or 'validation mismatch; inspect run records'
+        infrastructure_failure = not row['valid_episode'] and row['status'] not in ('flight_state_changed','mode_changed')
+        consecutive_invalid = consecutive_invalid + 1 if infrastructure_failure else 0
+        row['progress_600s'] = result.get('budget_checkpoint_600s',{}).get('progress') if row['valid_episode'] else None
+        row['checkpoint_600_status'] = result.get('budget_checkpoint_600s',{}).get('status')
+        save()
+        if not result.get('cleanup_ok'):
+            raise RuntimeError('Cleanup not confirmed; refusing overlapping experiments: '+str(path.parent))
+        if (row['status'] == 'navigation_review_required' or
+                (row['status'] in ('all_goals_reached','budget_exhausted') and
+                 result.get('navigation_execution',{}).get('confirmed') is not True)):
+            row['failure_detail'] = result.get('detail') or 'Actual local trajectory plus displacement not confirmed'
+            batch_state = 'review_required'
+            error = row['failure_detail']
+            save()
+            break
+        if consecutive_invalid >= 3:
+            raise RuntimeError('Three consecutive infrastructure/validation failures; retained failures and halted for diagnosis')
+    else:
+        batch_state='completed' if all(r['valid_episode'] for r in rows) else 'completed_with_failures'
+except KeyboardInterrupt:
+    batch_state='interrupted';error='User or signal interruption'
+except Exception as exc:
+    batch_state='failed';error=str(exc)
+    print('[HALT]',error,flush=True)
+finally:
+    signal.signal(signal.SIGINT,signal.SIG_IGN)
+    signal.signal(signal.SIGTERM,signal.SIG_IGN)
+    if child is not None:
+        if child.poll() is None:
+            child.send_signal(signal.SIGINT)
+            child.wait()
+        row['exit_code']=child.returncode
+        path=Path(row['result_file'])
+        last=json.loads(path.read_text()) if path.is_file() else {}
+        for key in ('status','reached_count','target_count','progress','elapsed_sim_s','path_length_m'):
+            if key in last:row[key]=last[key]
+        row['valid_episode']=False
+        row['failure_detail']=error
+    save()
+    lock.close()
+    print('[BATCH]',batch_state,opts.output,flush=True)
+raise SystemExit(0 if batch_state in ('completed','completed_with_failures') else 1)

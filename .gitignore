@@ -19,4 +19,6 @@ __pycache__/
 .pytest_cache/
 .coverage
 htmlcov/
+/raven-experiments/
+/batch-preview*.json
 # smoke_isaac6.sh is required by RAVEN_setup.sh; keep it versioned.

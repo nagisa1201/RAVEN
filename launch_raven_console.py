@@ -11,10 +11,10 @@
 Ctrl+C 停止本次管理的容器，不删除镜像、卷或缓存。
 默认手动起飞/跟随路径；仅显式开启 --auto-takeoff / --auto-plan 时自动发送启动指令。
 实验模式：--episode-seconds 600 --goal-radius 3（本地验证参数，非已确认的论文原值）。
-导航接近航点阈值：--waypoint-radius 5（默认）；设为 3 可恢复原阈值，独立于评分半径。
+导航接近航点阈值：保持作者原版 3 米，独立于评分半径。
 实验模式完成、预算耗尽或关键进程失败后保存结果并停止本轮容器。
---disable-macvo 可停用当前仿真控制未使用的视觉里程计。
-默认不启动会与 RayFronts 竞争 /global_plan 的随机规划器；--keep-random-walk 恢复。
+默认按作者配置启动 MACVO 和随机规划器，不自动删减模块。
+只有显式 --disable-macvo / --disable-random-walk 才停用对应模块。
 此启动器不能保证任意长时运行均无 CUDA OOM。
 """
 
@@ -22,7 +22,6 @@ import argparse
 import concurrent.futures
 import datetime
 import fcntl
-import hashlib
 import json
 import logging
 from logging.handlers import RotatingFileHandler
@@ -43,16 +42,18 @@ ROOT = Path(__file__).resolve().parent
 STACK = ROOT / 'AirStack'
 RAY = 'rayfronts_container'
 LVLM = 'lvlm_container'
+METHODS = {'raven': 'RAVEN', 'frontier3d': 'Frontier-3D',
+           'fpv-lvlm': 'FPV+LVLM', 'vlfm3d': 'VLFM-3D'}
 ANSI = re.compile(r'\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))')
 
 # Passed as a single argv item, never interpolated into shell source.
 # The original input_prompt.py publishes the same String at 5 Hz.
 ROS_HELPER = r'''
-import os, time, rclpy
+import json, os, select, sys, time, rclpy
 from std_msgs.msg import String
 from rosgraph_msgs.msg import Clock
 from nav_msgs.msg import Odometry
-from sensor_msgs.msg import PointCloud2
+from sensor_msgs.msg import PointCloud2, Image
 from rclpy.qos import qos_profile_sensor_data
 rclpy.init()
 node = rclpy.create_node('raven_console_task', enable_rosout=False)
@@ -61,6 +62,20 @@ pub = node.create_publisher(String, '/input_prompt', 10)
 def publish():
     msg = String(); msg.data = task; pub.publish(msg)
 node.create_timer(0.2, publish)
+if os.environ.get('RAVEN_TASK_CONTROL') == '1':
+    def update_task():
+        global task
+        if select.select([sys.stdin], [], [], 0)[0]:
+            line = sys.stdin.readline()
+            if not line:
+                raise RuntimeError('Task controller disconnected')
+            command = json.loads(line)
+            task = command['task']
+            if not isinstance(task, str) or not task.strip():
+                raise ValueError('Empty task update')
+            publish()
+            print('TASK_SWITCHED ' + json.dumps({'task': task}), flush=True)
+    node.create_timer(0.1, update_task)
 seen = {}
 started = time.monotonic()
 clock = [None, None]
@@ -73,12 +88,16 @@ def mark(key):
     return lambda msg: seen.update({key: time.monotonic()})
 node.create_subscription(Clock, '/clock', clock_cb, qos_profile_sensor_data)
 node.create_subscription(Odometry, '/robot_1/odometry_conversion/odometry', mark('odom'), qos_profile_sensor_data)
-node.create_subscription(PointCloud2, '/rayfronts/voxel_rgb', mark('map'), qos_profile_sensor_data)
+observation = 'image' if os.environ.get('RAVEN_REQUIRE_MAP', '1') == '0' else 'map'
+if observation == 'image':
+    node.create_subscription(Image, '/robot_1/sensors/front_stereo/left/image_rect', mark('image'), qos_profile_sensor_data)
+else:
+    node.create_subscription(PointCloud2, '/rayfronts/voxel_rgb', mark('map'), qos_profile_sensor_data)
 def report():
     now = time.monotonic()
     details = []
     bad = []
-    for key, limit in [('clock', 10), ('odom', 10), ('map', 60)]:
+    for key, limit in [('clock', 10), ('odom', 10), (observation, 60)]:
         age = now - seen.get(key, started)
         state = ('%.1fs ago' % age) if key in seen else 'waiting %.0fs' % age
         details.append(key + '=' + state)
@@ -137,6 +156,7 @@ class AutoStart:
         self.takeoff = os.environ['RAVEN_AUTO_TAKEOFF'] == '1'
         self.plan = os.environ['RAVEN_AUTO_PLAN'] == '1'
         self.timeout = float(os.environ['RAVEN_AUTO_TIMEOUT'])
+        self.observation = 'image' if os.environ.get('RAVEN_REQUIRE_MAP', '1') == '0' else 'map'
         self.phase = 'WAIT_READY' if self.takeoff else 'WAIT_TAKEOFF'
         self.phase_start = time.monotonic()
         self.last_report = 0.0
@@ -150,6 +170,7 @@ class AutoStart:
         self.last_fcu_warning = ''
         self.seen = {}
         self.values = {}
+        subscribe_navigation_sensors(node, self.record)
         self.clock_value = None
         self.pub = node.create_publisher(BehaviorTreeCommands, '/robot_1/behavior/behavior_tree_commands', 10)
         node.create_subscription(Clock, '/clock', self.clock_cb, qos_profile_sensor_data)
@@ -163,8 +184,13 @@ class AutoStart:
                                  self.status_text_cb, qos_profile_sensor_data)
         node.create_subscription(Odometry, '/robot_1/odometry_conversion/odometry',
                                  lambda msg: self.record('odom', True), qos_profile_sensor_data)
-        node.create_subscription(PointCloud2, '/rayfronts/voxel_rgb',
-                                 lambda msg: self.record('map', msg.width * msg.height > 0), qos_profile_sensor_data)
+        if self.observation == 'image':
+            from sensor_msgs.msg import Image
+            node.create_subscription(Image, '/robot_1/sensors/front_stereo/left/image_rect',
+                                     lambda msg: self.record('image', msg.width * msg.height > 0), qos_profile_sensor_data)
+        else:
+            node.create_subscription(PointCloud2, '/rayfronts/voxel_rgb',
+                                     lambda msg: self.record('map', msg.width * msg.height > 0), qos_profile_sensor_data)
         node.create_subscription(Path, '/robot_1/global_plan',
                                  lambda msg: self.record('path', len(msg.poses) > 1), qos_profile_sensor_data)
         def bool_callback(key):
@@ -231,6 +257,7 @@ class AutoStart:
 
     def ready(self):
         return (self.truth('clock') and self.truth('odom') and self.fresh('state')
+                and all(self.truth(k) for k in ('left_camera_info', 'right_camera_info', 'stereo_disparity'))
                 and self.values['state'].connected
                 and self.fresh('state_estimate_timed_out')
                 and not self.values['state_estimate_timed_out']
@@ -251,6 +278,9 @@ class AutoStart:
         return self.fresh('health') and bool(self.values['health'].sensors_health & self.PREARM_CHECK)
 
     def wait_reason(self):
+        missing = [k for k in ('left_camera_info', 'right_camera_info', 'stereo_disparity') if not self.truth(k)]
+        if missing:
+            return 'waiting for valid stereo sensor streams: ' + ', '.join(missing)
         if not self.ready():
             return 'waiting for fresh clock/odometry/FCU/behavior-tree connection'
         if not self.fresh('landed'):
@@ -340,11 +370,11 @@ class AutoStart:
         if now - self.last_report >= 10:
             self.last_report = now
             state = self.values.get('state')
-            print('AUTO WAIT %s | ready=%s prearm=%s armed=%s landed=%s airborne=%s map=%s path=%s attempt=%d/%d | %s' %
+            print('AUTO WAIT %s | ready=%s prearm=%s armed=%s landed=%s airborne=%s %s=%s path=%s attempt=%d/%d | %s' %
                   (self.phase, self.ready(), self.prearm_ready(),
                    state.armed if state and self.fresh('state') else 'unknown',
                    self.values.get('landed') if self.fresh('landed') else 'unknown',
-                   self.airborne(), self.truth('map', 60), self.truth('path', 30),
+                   self.airborne(), self.observation, self.truth(self.observation, 60), self.truth('path', 30),
                    self.attempts, self.MAX_ATTEMPTS, self.wait_reason()), flush=True)
         if self.phase == 'WAIT_READY':
             if self.ever_armed_or_airborne or self.truth('auto_takeoff_commanded'):
@@ -423,7 +453,7 @@ class AutoStart:
                 print('AUTO takeoff complete confirmed (armed + OFFBOARD + IN_AIR + takeoff_complete)', flush=True)
                 self.move('WAIT_PLAN' if self.plan else 'DONE')
         elif self.phase == 'WAIT_PLAN':
-            if self.airborne() and self.truth('map', 60) and self.truth('path', 30):
+            if self.airborne() and self.truth(self.observation, 60) and self.truth('path', 30):
                 if self.truth('global_plan_commanded') and self.truth('actions') and 'Follow Global Plan' in self.values['actions']:
                     self.move('DONE')
                 else:
@@ -459,275 +489,19 @@ if __name__ == '__main__':
 '''
 
 
-# Read-only telemetry: no goal positions or evaluator decisions reach the planner.
-EPISODE_HELPER = r'''
-import json, time, rclpy
-from std_msgs.msg import Bool, String
-from rosgraph_msgs.msg import Clock
-from nav_msgs.msg import Odometry
-from sensor_msgs.msg import PointCloud2
-from mavros_msgs.msg import State
-from rclpy.qos import qos_profile_sensor_data
-rclpy.init()
-node = rclpy.create_node('raven_console_evaluation', enable_rosout=False,
-                        start_parameter_services=False)
-seen, values = {}, {}
-last_clock = None
-def record(key, value):
-    values[key] = value
-    seen[key] = time.monotonic()
-def clock_cb(msg):
-    global last_clock
-    value = msg.clock.sec + msg.clock.nanosec / 1e9
-    if value != last_clock:
-        record('clock', value)
-    last_clock = value
-def odom_cb(msg):
-    p = msg.pose.pose.position
-    record('odom', {'position': [p.x, p.y, p.z], 'frame': msg.header.frame_id,
-                   'stamp': msg.header.stamp.sec + msg.header.stamp.nanosec / 1e9})
-def state_cb(msg):
-    record('state', {'armed': msg.armed, 'connected': msg.connected, 'mode': msg.mode})
-def bool_cb(key):
-    def callback(msg): record(key, msg.data)
-    return callback
-node.create_subscription(Clock, '/clock', clock_cb, qos_profile_sensor_data)
-node.create_subscription(Odometry, '/robot_1/odometry_conversion/odometry', odom_cb, qos_profile_sensor_data)
-node.create_subscription(State, '/robot_1/interface/mavros/state', state_cb, qos_profile_sensor_data)
-node.create_subscription(PointCloud2, '/rayfronts/voxel_rgb',
-    lambda msg: record('map', bool(msg.width * msg.height)), qos_profile_sensor_data)
-for key in ('global_plan_commanded', 'takeoff_complete', 'pause_commanded', 'land_commanded',
-            'disarm_commanded', 'rewind_commanded', 'state_estimate_timed_out'):
-    node.create_subscription(Bool, '/robot_1/behavior/' + key + '_success', bool_cb(key), 10)
-node.create_subscription(String, '/robot_1/behavior/active_actions',
-    lambda msg: record('actions', msg.data), 10)
-lvlm_sequence = 0
-def lvlm_cb(msg):
-    global lvlm_sequence
-    lvlm_sequence += 1
-    record('lvlm_output', {'text': msg.data, 'sequence': lvlm_sequence})
-node.create_subscription(String, '/lvlm_output', lvlm_cb, 10)
-def report():
-    now = time.monotonic()
-    print('RAVEN_EVENT ' + json.dumps({'values': values,
-          'ages': {k: now - v for k, v in seen.items()}}, allow_nan=False), flush=True)
-node.create_timer(0.2, report)
-try:
-    rclpy.spin(node)
-except KeyboardInterrupt:
-    pass
-finally:
-    node.destroy_node()
-    if rclpy.ok(): rclpy.shutdown()
-'''
+# Experiment data collection/scoring is isolated from process supervision.
+from raven_experiment_recorder import (
+    EPISODE_HELPER, Episode as _Episode, SessionRecorder, box_distance, load_goals,
+    task_classes, task_kind, task_sequence,
+    NAVIGATION_SENSOR_HELPER,
+)
+AUTO_HELPER = NAVIGATION_SENSOR_HELPER + AUTO_HELPER
 
 
-def load_goals(scene, task, pose):
-    path = ROOT / 'RayFronts/rayfronts/annotations' / (scene + '.json')
-    data = json.loads(path.read_text())
-    classes = set(x.strip().lower() for x in task.split(',') if x.strip())
-    available = set(x['class'].strip().lower() for x in data)
-    missing = classes - available
-    if missing:
-        raise ValueError('标注中没有类别 ' + ', '.join(sorted(missing)) +
-                         '；可选：' + ', '.join(sorted(available)))
-    offset = [float(pose['DRONE_' + k]) for k in ('X', 'Y', 'Z')]
-    goals = []
-    for index, item in enumerate(data):
-        if item['class'].strip().lower() not in classes:
-            continue
-        box = item['bbox_world']
-        center, size = box['center_xyz_m'], box['size_xyz_m']
-        angles = box.get('orientation_deg', [0., 0., 0.])
-        if (any(len(x) != 3 for x in (center, size, angles)) or
-                not all(math.isfinite(v) for v in [*center, *size, *angles]) or
-                any(v <= 0 for v in size)):
-            raise ValueError('无效标注包围盒：' + str(index))
-        # Same ENU translation as upstream annotation_viz.py. MAVROS local ENU
-        # axes are not rotated by the vehicle's initial heading.
-        goals.append({'id': index, 'class': item['class'],
-                      'center': [c - o for c, o in zip(center, offset)],
-                      'size': size, 'orientation_deg': angles})
-    if not goals:
-        raise ValueError('任务没有可评分的真实目标')
-    return goals, str(path), hashlib.sha256(path.read_bytes()).hexdigest()
-
-
-def box_distance(point, goal):
-    """Euclidean point-to-oriented-box distance, metres; zero inside the box."""
-    x, y, z = [p - c for p, c in zip(point, goal['center'])]
-    roll, pitch, yaw = map(math.radians, goal['orientation_deg'])
-    # Apply inverse Rz(yaw) Ry(pitch) Rx(roll).
-    x, y = math.cos(yaw)*x + math.sin(yaw)*y, -math.sin(yaw)*x + math.cos(yaw)*y
-    x, z = math.cos(pitch)*x - math.sin(pitch)*z, math.sin(pitch)*x + math.cos(pitch)*z
-    y, z = math.cos(roll)*y + math.sin(roll)*z, -math.sin(roll)*y + math.cos(roll)*z
-    return math.sqrt(sum(max(abs(v) - s/2, 0.)**2 for v, s in zip((x, y, z), goal['size'])))
-
-
-class Episode:
-    """Host-side scoring only. All local protocol choices are recorded explicitly."""
-    def __init__(self, args, run_dir, emit, now=time.monotonic):
-        self.args, self.run_dir, self.emit, self.now = args, run_dir, emit, now
-        self.goals, annotation, digest = load_goals(args.env, args.task, args.pose)
-        self.created = now()
-        self.last_event = self.created
-        self.started = None
-        self.start_sim = None
-        self.last_sim = None
-        self.last_stamp = None
-        self.last_position = None
-        self.last_report = 0.
-        self.hits = {}
-        self.distance = 0.
-        self.done = False
-        self.telemetry = None
-        self.trajectory = None
-        self.result = {'schema_version': 1, 'status': 'waiting_for_navigation',
-            'scene': args.env, 'task': args.task, 'pose': args.pose,
-            'annotation_file': annotation, 'annotation_sha256': digest,
-            'protocol': 'local_progress_validation', 'paper_exact_reproduction': False,
-            'paper': 'https://arxiv.org/html/2509.23563v1#S4.SS3',
-            'protocol_note': 'Progress K/M follows paper; distance threshold, budget and clock origin are local choices; author values not published in reviewed sources.',
-            'goal_radius_m': args.goal_radius, 'waypoint_radius_m': args.waypoint_radius,
-            'episode_seconds': args.episode_seconds,
-            'budget_clock': 'simulation /clock', 'start_condition': 'armed OFFBOARD, takeoff complete, Follow Global Plan confirmed',
-            'pose_source': '/robot_1/odometry_conversion/odometry (MAVROS estimate)',
-            'annotation_transform': 'world ENU minus configured spawn translation; same as annotation_viz.py',
-            'arrival_rule': 'sampled 3D distance to oriented ground-truth box <= radius; each instance once',
-            'collision_detection': 'not available; proximity score is not collision-free certification',
-            'PPL': None, 'PPL_note': 'Oracle optimal path d_K is unavailable',
-            'lvlm_enabled': args.lvlm, 'macvo_enabled': not args.disable_macvo,
-            'random_walk_enabled': args.keep_random_walk, 'goals': self.goals,
-            'target_count': len(self.goals), 'reached_count': 0, 'progress': 0.,
-            'elapsed_sim_s': 0., 'elapsed_wall_s': 0., 'path_length_m': 0.,
-            'path_to_last_goal_m': None, 'reached': [], 'lvlm_responses': 0}
-        self.last_lvlm = None
-        self.save()
-        emit('EPISODE', f'真实目标={len(self.goals)}；半径={args.goal_radius}m；预算={args.episode_seconds}s 仿真时间。参数来源=本地验证，非论文原值。')
-
-    def save(self):
-        self.result.update(reached_count=len(self.hits), progress=len(self.hits)/len(self.goals),
-                           path_length_m=self.distance, reached=list(self.hits.values()))
-        temporary = self.run_dir / 'result.json.tmp'
-        temporary.write_text(json.dumps(self.result, ensure_ascii=False, indent=2, allow_nan=False)+'\n')
-        temporary.replace(self.run_dir / 'result.json')
-
-    def finish(self, reason, detail=''):
-        if self.done:
-            return
-        self.done = True
-        self.result.update(status=reason, detail=detail,
-                           ended_at=datetime.datetime.now().astimezone().isoformat())
-        if self.started is not None:
-            self.result['elapsed_wall_s'] = self.now() - self.started
-        self.save()
-        if self.trajectory:
-            self.trajectory.close()
-        self.emit('RESULT', f'{reason} | Progress={len(self.hits)}/{len(self.goals)} '
-                  f'({100*len(self.hits)/len(self.goals):.2f}%) | {detail} | {self.run_dir / "result.json"}')
-
-    def event(self, event):
-        if self.done:
-            return
-        now = self.now()
-        self.last_event, self.telemetry = now, event
-        values, ages = event['values'], event['ages']
-        def fresh(key, limit=5.):
-            return key in values and 0 <= ages.get(key, math.inf) <= limit
-        if fresh('lvlm_output'):
-            response = values['lvlm_output']
-            # Count response arrivals (even repeated text), not 5 Hz telemetry copies.
-            token = response['sequence']
-            if token != self.last_lvlm:
-                self.last_lvlm = token
-                self.result['lvlm_responses'] += 1
-                self.emit('LVLM-RESULT', response['text'])
-        if not fresh('clock') or not fresh('odom'):
-            return
-        sim = values['clock']
-        odom = values['odom']
-        point, stamp = odom['position'], odom['stamp']
-        if (odom['frame'] != 'map' or len(point) != 3 or
-                not all(math.isfinite(v) for v in [sim, stamp, *point])):
-            self.finish('invalid_pose', '需要有限数值的 map 坐标位置')
-            return
-        state = values.get('state', {})
-        if self.started is None:
-            ready = (fresh('state') and state.get('connected') and state.get('armed') and
-                state.get('mode') == 'OFFBOARD' and fresh('takeoff_complete') and values['takeoff_complete'] and
-                fresh('global_plan_commanded') and values['global_plan_commanded'] and
-                fresh('actions') and 'Follow Global Plan' in values['actions'] and
-                fresh('map', 60.) and values['map'])
-            if not ready:
-                return
-            self.started, self.start_sim = now, sim
-            self.result.update(status='running', started_at=datetime.datetime.now().astimezone().isoformat())
-            self.trajectory = (self.run_dir / 'trajectory.jsonl').open('w', buffering=1)
-            self.emit('EPISODE', 'START：导航已确认，开始计算预算和 Progress。')
-        if self.last_sim is not None and sim < self.last_sim - .001:
-            self.finish('clock_reset', '仿真时钟倒退，不能合并不同轮次')
-            return
-        self.last_sim = sim
-        elapsed = sim - self.start_sim
-        self.result.update(elapsed_sim_s=elapsed, elapsed_wall_s=now-self.started)
-        if elapsed > self.args.episode_seconds:
-            self.finish('budget_exhausted', '仿真时间预算耗尽，保留部分完成比例')
-            return
-        if fresh('state') and (not state.get('connected') or not state.get('armed') or state.get('mode') != 'OFFBOARD'):
-            self.finish('flight_state_changed', '飞行连接/解锁/OFFBOARD 状态变化')
-            return
-        for key in ('pause_commanded', 'land_commanded', 'disarm_commanded', 'rewind_commanded'):
-            if fresh(key) and values[key]:
-                self.finish('mode_changed', key)
-                return
-        if stamp != self.last_stamp:
-            if self.last_stamp is not None and stamp < self.last_stamp:
-                self.finish('odometry_reset', '里程计时间倒退')
-                return
-            if self.last_position is not None:
-                self.distance += math.dist(point, self.last_position)
-            self.last_position, self.last_stamp = point, stamp
-            self.trajectory.write(json.dumps({'sim_elapsed_s': elapsed, 'wall_elapsed_s': now-self.started,
-                'odom_stamp': stamp, 'position_map': point, 'path_length_m': self.distance})+'\n')
-            for goal in self.goals:
-                if goal['id'] in self.hits:
-                    continue
-                distance = box_distance(point, goal)
-                if distance <= self.args.goal_radius:
-                    self.hits[goal['id']] = {'id': goal['id'], 'class': goal['class'],
-                        'distance_m': distance, 'position_map': point, 'elapsed_sim_s': elapsed,
-                        'elapsed_wall_s': now-self.started, 'path_length_m': self.distance}
-                    self.result['path_to_last_goal_m'] = self.distance
-                    self.emit('EPISODE', f'REACHED {goal["class"]}#{goal["id"]} distance={distance:.3f}m；{len(self.hits)}/{len(self.goals)}')
-                    self.save()
-            if len(self.hits) == len(self.goals):
-                self.finish('all_goals_reached', '全部真实目标实例满足配置的距离条件')
-                return
-        if elapsed >= self.args.episode_seconds:
-            self.finish('budget_exhausted')
-
-    def tick(self):
-        if self.done:
-            return
-        now = self.now()
-        if self.started is None:
-            if now-self.created > self.args.auto_timeout:
-                self.finish('startup_timeout', '在启动等待上限内未进入导航')
-        else:
-            if now-self.started > self.args.episode_wall_timeout:
-                self.finish('wall_watchdog', '真实时间保护上限；不算论文预算正常结束')
-            event = self.telemetry or {'ages': {}}
-            for key in ('clock', 'odom', 'map', 'state', 'actions'):
-                age = event['ages'].get(key, math.inf) + now-self.last_event
-                if age > self.args.data_timeout:
-                    self.finish('data_stale', f'{key} 未更新 {age:.1f}s')
-                    break
-        if not self.done and now-self.last_report >= 10:
-            self.last_report = now
-            self.save()
-            self.emit('EPISODE', f'{self.result["status"]} | Progress={len(self.hits)}/{len(self.goals)} '
-                f'| sim={self.result["elapsed_sim_s"]:.1f}/{self.args.episode_seconds:.1f}s '
-                f'| wall={self.result["elapsed_wall_s"]:.1f}s | path={self.distance:.1f}m')
+class Episode(_Episode):
+    def __init__(self, args, run_dir, emit, now=time.monotonic, event_sink=None, task_switch=None):
+        super().__init__(args, run_dir, emit, now=now, goal_loader=load_goals,
+                         event_sink=event_sink, task_switch=task_switch)
 
 
 def arguments(argv=None):
@@ -737,19 +511,34 @@ def arguments(argv=None):
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--env', choices=scenes, default='RetroNeighborhood', help='场景名')
     parser.add_argument('--task', help='语义目标，例如 "water tower"；未填时在启动前输入')
+    parser.add_argument('--task-type', choices=('I', 'II', 'III'), help='论文任务类别；默认按目标类别数判断 I/II；III 须提供 --next-task')
+    parser.add_argument('--next-task', help='III 类第二个目标类别：第一类至少到达一个实例后公开，保留地图和整轮预算')
+    parser.add_argument('--experiment-type', choices=('single_run', 'ablation', 'comparison'), default='single_run', help='实验记录分类标签')
+    parser.add_argument('--variant', help='实验设置的记录标签；不改变算法模块开关')
+    parser.add_argument('--ablation', choices=('full', 'voxel', 'ray', 'voxel-ray'),
+                        help='论文消融开关：完整、仅体素、仅射线、体素＋射线；均保留前沿兜底')
+    parser.add_argument('--repeat-index', type=int, default=1, help='同一任务的重复试验编号；仅记录，不自动连续运行')
+    parser.add_argument('--method', choices=METHODS, default='raven', help='算法对比方法；默认保留 RAVEN')
+    parser.add_argument('--comparison', action='store_true', help='四组共用相机和路径就绪条件；非消融实验')
+    parser.add_argument('--seed', type=int, help='固定算法随机数种子；不保证 GPU/仿真逐位确定性')
     parser.add_argument('--lvlm', action='store_true', help='同时开启可选 LVLM（额外占用显存）')
-    parser.add_argument('--disable-macvo', action='store_true', help='不启动当前仿真控制链路未使用的 MACVO')
-    parser.add_argument('--keep-random-walk', action='store_true', help='恢复 AirStack 随机规划器（会与 RayFronts 共用全局路径话题）')
+    parser.add_argument('--disable-macvo', action='store_true', help='显式停用 MACVO；默认按作者配置启动')
+    random_walk = parser.add_mutually_exclusive_group()
+    random_walk.add_argument('--keep-random-walk', dest='keep_random_walk', action='store_true',
+                             help='按作者配置启动随机规划器（默认；由原 Global Plan 流程启用）')
+    random_walk.add_argument('--disable-random-walk', dest='keep_random_walk', action='store_false',
+                             help='显式停用随机规划器；属于偏离作者默认的实验配置')
+    parser.set_defaults(keep_random_walk=True)
     parser.add_argument('--episode-seconds', type=float, help='启用评估：导航开始后的仿真时间预算；必须同时指定 --goal-radius')
     parser.add_argument('--goal-radius', type=float, help='到真实目标包围盒的距离阈值（米）；作者原始评估阈值未公开')
-    parser.add_argument('--waypoint-radius', type=float, default=5., help='体素导航访问候选的航点距离阈值（米），默认 5；原导航值为 3；独立于 --goal-radius')
-    parser.add_argument('--episode-wall-timeout', type=float, default=3600, help='评估的真实时间保护上限，默认 3600 秒')
+    parser.add_argument('--waypoint-radius', type=float, default=3., choices=(3.,), help='记录作者原版体素导航的固定 3 米阈值；不覆盖算法参数，独立于 --goal-radius')
+    parser.add_argument('--episode-wall-timeout', type=float, default=10800, help='评估的真实时间保护上限，默认 10800 秒（3 小时）')
     parser.add_argument('--data-timeout', type=float, default=60, help='评估中关键数据持续中断的真实秒数，默认 60')
     parser.add_argument('--min-free-vram', type=float, default=512, help='评估时空闲显存连续 5 秒低于该 MiB 值则记录资源不足并结束；默认 512，0 关闭；不能保证捕获瞬时 OOM')
     parser.add_argument('--low-vram', action='store_true',
                         help='关闭 Isaac 观察窗口/视口刷新，RayFronts 使用 expandable_segments；不改算法或传感器')
     parser.add_argument('--auto-takeoff', action='store_true', help='就绪后自动执行 Arm and Takeoff')
-    parser.add_argument('--auto-plan', action='store_true', help='起飞完成且地图/路径更新后自动执行 Global Plan；不隐含自动起飞')
+    parser.add_argument('--auto-plan', action='store_true', help='起飞完成且观测/路径就绪后自动执行 Global Plan；不隐含自动起飞')
     parser.add_argument('--auto-timeout', type=float, default=900,
                         help='自动流程每个等待阶段的超时秒数，默认 900；指令确认超时为 15 秒')
     for key in ('x', 'y', 'z', 'qx', 'qy', 'qz', 'qw'):
@@ -759,6 +548,20 @@ def arguments(argv=None):
     parser.add_argument('--skip-build', action='store_true', help='跳过原启动流程的 colcon build')
     parser.add_argument('--log-dir', type=Path, help='日志目录；默认 ~/.cache/raven/console/<时间>')
     args = parser.parse_args(argv)
+    if args.ablation:
+        if args.method != 'raven' or args.comparison or args.experiment_type == 'comparison':
+            parser.error('--ablation 不能与算法对比混用')
+        if args.variant and args.variant != args.ablation:
+            parser.error('--variant 与实际 --ablation 配置不一致')
+        args.experiment_type = 'ablation'
+        args.variant = args.ablation
+        args.lvlm = args.ablation == 'full'
+    if args.seed is not None and not 0 <= args.seed < 2**32:
+        parser.error('--seed 必须在 0 到 2**32-1 之间')
+    if args.method == 'fpv-lvlm':
+        args.lvlm = True
+    elif args.method in ('frontier3d', 'vlfm3d'):
+        args.lvlm = False
     if not math.isfinite(args.auto_timeout) or args.auto_timeout <= 0:
         parser.error('--auto-timeout 必须为有限正数')
     if (args.episode_seconds is None) != (args.goal_radius is None):
@@ -778,6 +581,23 @@ def arguments(argv=None):
             parser.error('非交互终端必须提供 --task')
     if not args.task.strip():
         parser.error('--task 不能为空')
+    classes = task_classes(args.task)
+    if args.repeat_index < 1:
+        parser.error('--repeat-index 必须为正整数')
+    if args.next_task:
+        if args.task_type not in (None, 'III'):
+            parser.error('--next-task 只能用于 III 类任务')
+        args.task_type = 'III'
+    if args.task_type == 'III':
+        if (not args.next_task or len(classes) != 1 or len(task_classes(args.next_task)) != 1 or
+                classes == task_classes(args.next_task)):
+            parser.error('III 类需要两个不同的单类别：--task 第一类 --next-task 第二类')
+        if args.episode_seconds is None:
+            parser.error('III 类自动切换需要启用评估：--episode-seconds 和 --goal-radius')
+    elif args.task_type == 'I' and len(classes) != 1:
+        parser.error('I 类只能指定一个类别')
+    elif args.task_type == 'II' and len(classes) < 2:
+        parser.error('II 类至少需要两个逗号分隔的类别')
     pose = [0., 0., .07, 0., 0., 0., 1.]
     defaults = {'FireAcademy': [25.7, 11.5, .07, 0., 0., -.93, .366],
                 'ConstructionSite': [-30., -1.5, .07, 0., 0., 0., 1.],
@@ -790,10 +610,51 @@ def arguments(argv=None):
     args.pose = dict(zip(('DRONE_' + k.upper() for k in keys), map(str, pose)))
     if args.episode_seconds is not None:
         try:
-            load_goals(args.env, args.task, args.pose)
+            load_goals(args.env, ', '.join(task_sequence(args)), args.pose)
         except (OSError, ValueError, KeyError, TypeError) as exc:
             parser.error('无法建立评估任务：' + str(exc))
     return args
+
+
+def method_commands(args):
+    """One global planner per method; RAVEN's LVLM only provides semantic hints."""
+    ray = None
+    if args.method != 'fpv-lvlm':
+        script = 'run_vlfm.sh' if args.method == 'vlfm3d' else 'run_mapping_server_rosnode.sh'
+        ray = 'exec bash /workspace/RayFronts/' + script
+        if args.seed is not None:
+            ray += ' ' + shlex.quote('seed=' + str(args.seed))
+    lvlm = None
+    if args.lvlm:
+        script = 'baseline.py' if args.method == 'fpv-lvlm' else 'internvl3.py'
+        if args.seed is None:
+            lvlm = 'exec python3 -u ' + script
+        else:
+            code = ('import random, runpy, numpy as np, torch; '
+                    f'random.seed({args.seed}); np.random.seed({args.seed}); '
+                    f'torch.manual_seed({args.seed}); torch.cuda.manual_seed_all({args.seed}); '
+                    f'runpy.run_path({script!r}, run_name="__main__")')
+            lvlm = 'exec python3 -u -c ' + shlex.quote(code)
+    return {'mapping': ray, 'lvlm': lvlm}
+
+
+def open_run_lock(inherited_fd=None):
+    """Batch keeps this same flock across rounds; children only close their copy."""
+    path = Path.home() / '.cache/raven/console.lock'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if inherited_fd is None:
+        lock = path.open('a')
+    else:
+        fd = int(inherited_fd)
+        if not os.path.samestat(os.fstat(fd), path.stat()):
+            raise ValueError('对比实验继承的运行锁与 console.lock 不一致')
+        lock = os.fdopen(os.dup(fd), 'a')
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BaseException:
+        lock.close()
+        raise
+    return lock
 
 
 class Console:
@@ -810,11 +671,17 @@ class Console:
         self.handlers = {}
         self.repeated_notices = {}
         self.lvlm_ready = False
+        self.recorder_ready = False
         self.low_memory_since = None
         self.run_dir = args.log_dir or (Path.home() / '.cache/raven/console' /
                                        datetime.datetime.now().strftime('%Y%m%d-%H%M%S-%f'))
         self.run_dir.mkdir(parents=True, exist_ok=True)
-        self.episode = Episode(args, self.run_dir, self.emit) if args.episode_seconds is not None else None
+        self.recorder = SessionRecorder(args, self.run_dir, self.emit)
+        self.episode = Episode(args, self.run_dir, self.emit, event_sink=self.recorder.evaluation_event,
+                               task_switch=self.switch_task) if args.episode_seconds is not None else None
+        if self.episode:
+            self.episode.result['run_id'] = self.recorder.metadata['run_id']
+            self.episode.save()
 
     def emit(self, label, message):
         message = ANSI.sub('', message).rstrip('\r\n')
@@ -838,7 +705,11 @@ class Console:
         print(line, flush=True)
 
     def spawn(self, label, cmd):
-        proc = subprocess.Popen(cmd, cwd=STACK, env=self.env, stdin=subprocess.DEVNULL,
+        controlled_task = label == 'TASK' and self.args.next_task is not None
+        if controlled_task:
+            cmd = cmd[:2] + ['-i'] + cmd[2:]
+        proc = subprocess.Popen(cmd, cwd=STACK, env=self.env,
+                                stdin=subprocess.PIPE if controlled_task else subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 text=True, errors='replace', bufsize=1, start_new_session=True)
         self.children[label] = proc
@@ -850,12 +721,32 @@ class Console:
         threading.Thread(target=read, daemon=True).start()
         return proc
 
+    def switch_task(self, task):
+        proc = self.children.get('TASK')
+        if proc is None or proc.poll() is not None or proc.stdin is None:
+            raise RuntimeError('任务发布器未运行，无法公开第二阶段目标')
+        proc.stdin.write(json.dumps({'task': task}) + '\n')
+        proc.stdin.flush()
+        self.emit('TASK', '第一类实例已到达；公开第二阶段目标：' + task + '；地图、轨迹和预算不重置。')
+
     def pump(self, timeout=.2):
         try:
             label, line = self.events.get(timeout=timeout)
         except queue.Empty:
             return
         if line is not None:
+            if label == 'EVALUATION' and line.startswith('RAVEN_RECORD '):
+                try:
+                    self.recorder.consume(json.loads(line[len('RAVEN_RECORD '):]))
+                except Exception as exc:
+                    self.emit('ALERT', '实验记录失败：' + str(exc))
+                    self.recorder.metadata.setdefault('recording_errors', []).append(str(exc))
+                    if self.episode:
+                        self.episode.finish('recording_error', str(exc))
+                return
+            if label == 'EVALUATION' and line.startswith('RAVEN_RECORDER_READY'):
+                self.recorder_ready = True
+                return
             if label == 'EVALUATION' and line.startswith('RAVEN_EVENT '):
                 if self.episode and not self.stopping:
                     try:
@@ -864,6 +755,14 @@ class Console:
                         self.episode.finish('evaluation_error', str(exc))
                 return
             self.emit(label, line)
+            if label == 'ROBOT' and '[expand-' in line:
+                renderer = re.search(r'\bRenderer:\s+(.+)', ANSI.sub('', line))
+                if renderer:
+                    self.recorder.metadata['local_planner_execution'] = {
+                        'opengl_renderer': renderer.group(1).strip(),
+                        'provenance': 'live droan_gl GL_RENDERER output in ROBOT.log',
+                    }
+                    self.recorder.save()
             if label == 'AUTO' and line.startswith('AUTO_FAILURE ') and not self.stopping:
                 try:
                     self.auto_failure = json.loads(line[len('AUTO_FAILURE '):])
@@ -916,6 +815,9 @@ class Console:
         cmd = ['docker', 'exec', '-e', 'PYTHONUNBUFFERED=1', '-e', 'RCUTILS_LOGGING_BUFFERED_STREAM=0']
         values = dict(self.args.pose, ISAAC_SIM_SCRIPT_NAME=self.args.env + '_Launch.py',
                       ROS_DOMAIN_ID=self.env.get('ROS_DOMAIN_ID', '1'))
+        values['RAVEN_REQUIRE_MAP'] = '0' if self.args.comparison or self.args.method == 'fpv-lvlm' else '1'
+        if self.args.seed is not None:
+            values['PYTHONHASHSEED'] = str(self.args.seed)
         for key in ('HF_HUB_OFFLINE', 'TRANSFORMERS_OFFLINE', 'HF_HUB_DISABLE_TELEMETRY',
                     'ISAACSIM_ASSET_ROOT'):
             if key in self.env:
@@ -930,6 +832,7 @@ class Console:
         return cmd + [container, 'bash', '-ic', command]
 
     def setup(self):
+        commands = method_commands(self.args)
         # Load trusted local .env, then override only this run; never rewrite it.
         result = self.run(['bash', '-c', 'set -a; source "$1" && env -0', 'raven', str(STACK / '.env')])
         self.env.update(dict(entry.split('=', 1) for entry in result.stdout.split('\0') if '=' in entry))
@@ -954,7 +857,7 @@ class Console:
             if info:
                 command = ' '.join((info['Config'].get('Entrypoint') or []) +
                                    (info['Config'].get('Cmd') or []))
-                if any(token in command for token in ('mapping_server', 'internvl3', 'input_prompt', 'annotation_viz')):
+                if any(token in command for token in ('mapping_server', 'internvl3', 'baseline.py', 'input_prompt', 'annotation_viz')):
                     raise RuntimeError(f'{name} 自带自动启动命令，无法重复启动。请先停止并移除此旧容器后重试（保留镜像/缓存）。')
         running = [name for name, info in infos.items() if info and info['State']['Running']]
         if running and not self.args.restart:
@@ -979,11 +882,19 @@ class Console:
             raise RuntimeError('无法唯一确定已启动的 robot 容器')
         robot = robots[0]
         self.containers = ['isaac-sim', robot]
+        # Subscribe before starting the simulator so takeoff is part of the full record.
+        self.spawn('EVALUATION', self.exec_cmd(robot,
+            'source /opt/ros/humble/setup.bash && exec python3 -u -c ' + shlex.quote(EPISODE_HELPER)))
+        deadline = time.monotonic() + 30
+        while not self.recorder_ready:
+            self.pump()
+            if self.children['EVALUATION'].poll() is not None or time.monotonic() > deadline:
+                raise RuntimeError('实验记录器未就绪，见 EVALUATION.log')
         self.start_aux(RAY, 'rayfronts:desktop', ROOT / 'RayFronts', '/workspace/RayFronts')
         if self.args.lvlm:
             self.start_aux(LVLM, 'lvlm:latest', ROOT / 'LVLM', '/app')
             # Cache lives on /home. Transformers must not use the image's old /app/cache path.
-            self.spawn('LVLM', self.exec_cmd(LVLM, 'exec python3 -u internvl3.py',
+            self.spawn('LVLM', self.exec_cmd(LVLM, commands['lvlm'],
                 {'HF_HOME': '/root/.cache/huggingface', 'TRANSFORMERS_CACHE': '/root/.cache/huggingface/hub',
                  'PYTORCH_CUDA_ALLOC_CONF': 'expandable_segments:True'}, workdir='/app'))
             deadline = time.monotonic() + self.args.auto_timeout
@@ -994,28 +905,32 @@ class Console:
                 if time.monotonic() > deadline:
                     raise RuntimeError('LVLM 加载超时，终止启动')
             self.emit('SETUP', 'LVLM 模型加载已确认；继续启动仿真与导航。')
+        self.recorder.capture_metadata()
         for name in self.containers:
             self.spawn('DOCKER-' + name, ['docker', 'logs', '--follow', '--since', '1m', name])
         scene = '/isaac-sim/AirStack/simulation/isaac-sim/launch_scripts/' + self.args.env + '_Launch.py'
         offline_kit = ' --/app/extensions/registryEnabled=false' if self.env.get('RAVEN_OFFLINE') == '1' else ''
+        isaac_env = {'PLAY_SIM_ON_START': 'true', 'RAVEN_HEADLESS': '1' if self.args.low_vram else '0',
+                     'RAVEN_SIM_MULTI_GPU': self.env.get('RAVEN_SIM_MULTI_GPU', '0')}
         self.spawn('ISAAC', self.exec_cmd('isaac-sim',
                    'run_isaac_python ' + shlex.quote(scene) +
                    ' --ext-folder /isaac-sim/.local/share/ov/data/documents/Kit/shared/exts' + offline_kit,
-                   {'PLAY_SIM_ON_START': 'true', 'RAVEN_HEADLESS': '1' if self.args.low_vram else '0'}))
+                   isaac_env))
         launch = shlex.join(['ros2', 'launch', self.env.get('ROBOT_LAUNCH_PACKAGE', 'robot_bringup'),
                              self.env.get('ROBOT_LAUNCH_FILE', 'robot.launch.xml')])
         self.spawn('ROBOT', self.exec_cmd(robot,
                    ('' if self.args.skip_build else 'bws && ') + 'sws && exec ' + launch,
                    {'RAVEN_ENABLE_MACVO': 'false' if self.args.disable_macvo else 'true',
                     'RAVEN_ENABLE_RANDOM_WALK': 'true' if self.args.keep_random_walk else 'false'}))
-        self.emit('SETUP', f'MACVO={not self.args.disable_macvo}，随机规划器={self.args.keep_random_walk}；RAVEN 原有前沿探索保留。')
-        ray_env = {'RAVEN_WAYPOINT_RADIUS': str(self.args.waypoint_radius)}
+        self.emit('SETUP', f'方法={METHODS[self.args.method]}，MACVO={not self.args.disable_macvo}，随机规划器={self.args.keep_random_walk}。')
+        ray_env = {'RAVEN_METHOD': self.args.method,
+                   'RAVEN_ABLATION': self.args.ablation or 'full'}
         if self.args.low_vram:
             ray_env['PYTORCH_CUDA_ALLOC_CONF'] = 'expandable_segments:True'
         self.emit('SETUP', f'体素导航航点到达阈值 <{self.args.waypoint_radius:g}m；独立于 --goal-radius 评分半径。')
-        self.spawn('RAYFRONTS', self.exec_cmd(RAY, 'exec bash /workspace/RayFronts/run_mapping_server_rosnode.sh',
-                                             ray_env,
-                                             workdir='/workspace/RayFronts'))
+        if commands['mapping']:
+            self.spawn('RAYFRONTS', self.exec_cmd(RAY, commands['mapping'], ray_env,
+                                                 workdir='/workspace/RayFronts'))
         if self.args.low_vram:
             self.emit('SETUP', 'LOW_VRAM: Isaac 无观察窗口、关闭视口刷新；RayFronts expandable_segments=True；此开关不调整传感器配置。')
         if self.args.low_vram or self.episode:
@@ -1025,9 +940,8 @@ class Console:
         self.spawn('ANNOTATION', self.exec_cmd(RAY, 'exec python3 -u annotation_viz.py',
                                               workdir='/workspace/RayFronts'))
         self.spawn('TASK', self.exec_cmd(RAY, 'exec python3 -u -c ' + shlex.quote(ROS_HELPER),
-                                        {'RAVEN_TASK': self.args.task}, '/workspace/RayFronts'))
-        if self.episode:
-            self.spawn('EVALUATION', self.exec_cmd(robot, 'sws && exec python3 -u -c ' + shlex.quote(EPISODE_HELPER)))
+                                        {'RAVEN_TASK': self.args.task,
+                                         'RAVEN_TASK_CONTROL': '1' if self.args.next_task else '0'}, '/workspace/RayFronts'))
         if self.args.auto_takeoff or self.args.auto_plan:
             self.spawn('AUTO', self.exec_cmd(robot, 'sws && exec python3 -u -c ' + shlex.quote(AUTO_HELPER),
                        {'RAVEN_AUTO_TAKEOFF': str(int(self.args.auto_takeoff)),
@@ -1077,6 +991,7 @@ class Console:
 
     def shutdown(self):
         self.stopping = True
+        cleanup_ok = True
         if self.episode and not self.episode.done:
             self.episode.finish('interrupted', '启动器结束或人工中断')
         signal.signal(signal.SIGINT, signal.SIG_IGN)
@@ -1103,6 +1018,7 @@ class Console:
                     self.pump()
                 for future in futures:
                     name, code, error = future.result()
+                    cleanup_ok = cleanup_ok and code == 0
                     self.emit('STOP', name + (' 已停止' if code == 0 else ' 停止失败: ' + error))
         for proc in self.children.values():
             if proc.poll() is None:
@@ -1114,17 +1030,31 @@ class Console:
                 os.killpg(proc.pid, signal.SIGKILL)
         while not self.events.empty():
             self.pump(0)
+        if self.episode:
+            self.episode.result['cleanup_ok'] = cleanup_ok
+            self.episode.save()
+            self.recorder.record_score(self.episode.result)
+        self.recorder.close()
         self.emit('STOP', '日志：' + str(self.run_dir))
         for handler in self.handlers.values():
             handler.close()
+        return cleanup_ok
 
 
 def main():
     args = arguments()
     if args.dry_run:
         print(json.dumps({'scene': args.env, 'task': args.task, 'pose': args.pose,
-                          'services': ['Isaac Sim', 'Robot (含 RViz)', 'RayFronts', 'Annotation',
-                                       'Task publisher + data heartbeat'] + (['LVLM'] if args.lvlm else []),
+                          'task_type': task_kind(args), 'task_sequence': task_sequence(args),
+                          'experiment_type': 'comparison' if args.comparison else args.experiment_type,
+                          'variant': args.variant, 'repeat_index': args.repeat_index,
+                          'method': args.method, 'method_label': METHODS[args.method],
+                          'seed': args.seed, 'comparison': args.comparison,
+                          'planner_commands': method_commands(args),
+                          'services': ['Isaac Sim', 'Robot (含 RViz)', 'Annotation',
+                                       'Task publisher + data heartbeat'] +
+                                      (['RayFronts'] if args.method != 'fpv-lvlm' else []) +
+                                      (['LVLM'] if args.lvlm else []),
                           'restart_existing': args.restart, 'build_robot_workspace': not args.skip_build,
                           'logs': str(args.log_dir or Path.home() / '.cache/raven/console/<时间>'),
                           'ctrl_c': '停止本次启动的容器', 'auto_arm_takeoff': args.auto_takeoff,
@@ -1134,22 +1064,16 @@ def main():
                           'goal_radius_m': args.goal_radius, 'waypoint_radius_m': args.waypoint_radius,
                           'protocol': 'local_progress_validation',
                           'paper_exact_reproduction': False,
-                          'goal_count': len(load_goals(args.env, args.task, args.pose)[0]) if args.episode_seconds else None},
+                          'goal_count': len(load_goals(args.env, ', '.join(task_sequence(args)), args.pose)[0]) if args.episode_seconds else None},
                          ensure_ascii=False, indent=2))
         return 0
     # One launch owns the stack; release automatically on exit/crash.
-    lock_dir = Path.home() / '.cache/raven'
-    lock_dir.mkdir(parents=True, exist_ok=True)
-    with (lock_dir / 'console.lock').open('a') as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            print('已有 RAVEN 镜像构建或统一启动器占用运行锁。\n'
-                  '如果正在执行 build_raven_images.sh，请等它显示 [完成] 后再启动实验；'
-                  '否则请回到原启动器终端。\n'
-                  '--restart 只重启已有容器，不会中断正在运行的构建或启动器。',
-                  file=sys.stderr)
-            return 1
+    try:
+        lock = open_run_lock(os.environ.get('RAVEN_CONSOLE_LOCK_FD'))
+    except BlockingIOError:
+        print('已有 RAVEN 构建、实验或四组对比占用运行锁；请等原任务结束。', file=sys.stderr)
+        return 1
+    with lock:
         console = Console(args)
         def interrupt(signum, frame):
             raise KeyboardInterrupt
@@ -1169,7 +1093,8 @@ def main():
                 console.episode.finish('startup_or_supervisor_error', str(exc))
             code = 1
         finally:
-            console.shutdown()
+            if console.shutdown() is False:
+                code = code or 1
         return code
 
 
