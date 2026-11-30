@@ -11,7 +11,7 @@
 Ctrl+C 停止本次管理的容器，不删除镜像、卷或缓存。
 默认手动起飞/跟随路径；仅显式开启 --auto-takeoff / --auto-plan 时自动发送启动指令。
 实验模式：--episode-seconds 600 --goal-radius 3（本地验证参数，非已确认的论文原值）。
-导航接近航点阈值：保持作者原版 3 米，独立于评分半径。
+导航接近航点阈值：默认 3 米，可显式调整；独立于评分半径。
 实验模式完成、预算耗尽或关键进程失败后保存结果并停止本轮容器。
 默认按作者配置启动 MACVO 和随机规划器，不自动删减模块。
 只有显式 --disable-macvo / --disable-random-walk 才停用对应模块。
@@ -531,7 +531,10 @@ def arguments(argv=None):
     parser.set_defaults(keep_random_walk=True)
     parser.add_argument('--episode-seconds', type=float, help='启用评估：导航开始后的仿真时间预算；必须同时指定 --goal-radius')
     parser.add_argument('--goal-radius', type=float, help='到真实目标包围盒的距离阈值（米）；作者原始评估阈值未公开')
-    parser.add_argument('--waypoint-radius', type=float, default=3., choices=(3.,), help='记录作者原版体素导航的固定 3 米阈值；不覆盖算法参数，独立于 --goal-radius')
+    parser.add_argument(
+        '--waypoint-radius', type=float, default=3.0,
+        help='体素航点到达距离，单位米；作者原版为 3 米，独立于评分半径',
+    )
     parser.add_argument('--episode-wall-timeout', type=float, default=10800, help='评估的真实时间保护上限，默认 10800 秒（3 小时）')
     parser.add_argument('--data-timeout', type=float, default=60, help='评估中关键数据持续中断的真实秒数，默认 60')
     parser.add_argument('--min-free-vram', type=float, default=512, help='评估时空闲显存连续 5 秒低于该 MiB 值则记录资源不足并结束；默认 512，0 关闭；不能保证捕获瞬时 OOM')
@@ -923,8 +926,11 @@ class Console:
                    {'RAVEN_ENABLE_MACVO': 'false' if self.args.disable_macvo else 'true',
                     'RAVEN_ENABLE_RANDOM_WALK': 'true' if self.args.keep_random_walk else 'false'}))
         self.emit('SETUP', f'方法={METHODS[self.args.method]}，MACVO={not self.args.disable_macvo}，随机规划器={self.args.keep_random_walk}。')
-        ray_env = {'RAVEN_METHOD': self.args.method,
-                   'RAVEN_ABLATION': self.args.ablation or 'full'}
+        ray_env = {
+            'RAVEN_METHOD': self.args.method,
+            'RAVEN_ABLATION': self.args.ablation or 'full',
+            'RAVEN_WAYPOINT_RADIUS': str(self.args.waypoint_radius),
+        }
         if self.args.low_vram:
             ray_env['PYTORCH_CUDA_ALLOC_CONF'] = 'expandable_segments:True'
         self.emit('SETUP', f'体素导航航点到达阈值 <{self.args.waypoint_radius:g}m；独立于 --goal-radius 评分半径。')

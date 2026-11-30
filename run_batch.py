@@ -36,7 +36,7 @@ SELECT_VARIANTS = ['full', 'voxel', 'ray', 'voxel-ray']
 SEED = 17
 EPISODE_SECONDS = 1800
 EPISODE_WALL_TIMEOUT = 21600
-HEADLESS = False  # False: server 桌面显示 Isaac 和 RViz；True: 只保留 RViz
+HEADLESS = True  # False: server 桌面显示 Isaac 和 RViz；True: 只保留 RViz
 # ============================================================
 
 tasks = {
@@ -209,7 +209,7 @@ START_CHECKS = {'ConstructionSite': {'scene': 'ConstructionSite',
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--root', type=Path, default=Path(__file__).resolve().parent)
-parser.add_argument('--output', type=Path, default=None, help='默认 ~/raven-experiments/ablation-时间戳')
+parser.add_argument('--output', type=Path, default=None, help='默认 ~/nagisa/raven-experiments/ablation-时间戳')
 parser.add_argument('--scenes', nargs='+', choices=list(tasks), default=SELECT_SCENES)
 parser.add_argument('--task-types', nargs='+', choices=['I', 'II'], default=SELECT_TASK_TYPES)
 parser.add_argument('--tasks', nargs='+', help='每项任务分别加引号；多类别任务在同一引号内用逗号分隔')
@@ -241,7 +241,7 @@ if not 0 <= opts.seed < 2**32:
     parser.error('--seed 必须位于 [0, 2**32)')
 root = opts.root.expanduser().resolve()
 if opts.output is None:
-    opts.output = Path.home() / 'raven-experiments' / ('ablation-' + datetime.datetime.now().strftime('%Y%m%d_%H%M%S_%f'))
+    opts.output = Path.home() / 'nagisa' / 'raven-experiments' / ('ablation-' + datetime.datetime.now().strftime('%Y%m%d_%H%M%S_%f'))
 opts.output = opts.output.expanduser().resolve()
 if opts.output.is_relative_to(root):
     parser.error('实验数据目录必须位于仓库外，避免把结果提交到 Git')
@@ -273,6 +273,8 @@ behavior_classes = {
 base = subprocess.check_output(['bash', '-c',
     'source "$1" --source-config; printf "%s\\0" "${args[@]}"',
     'raven-batch', str(root/'run_raven_experiment.sh')]).decode().split('\0')[:-1]
+# Read the same value used by the single-run launcher; do not duplicate its default.
+waypoint_radius = float(base[base.index('--waypoint-radius') + 1])
 checks, plans = {}, []
 for task_type, scene_tasks in (('I', tasks), ('II', tasks_ii)):
     if task_type not in opts.task_types:
@@ -305,7 +307,7 @@ for task_type, scene_tasks in (('I', tasks), ('II', tasks_ii)):
                         overrides += ['--'+key, str(value)]
                     args = launch.arguments(base+overrides)
                     assert args.episode_seconds == opts.episode_seconds and args.episode_wall_timeout == opts.episode_wall_timeout
-                    assert args.goal_radius == 6 and args.waypoint_radius == 3
+                    assert args.goal_radius == 6 and args.waypoint_radius == waypoint_radius
                     assert args.auto_takeoff and args.auto_plan and args.restart
                     assert not args.disable_macvo and args.keep_random_walk and not args.comparison and args.low_vram == opts.headless
                     assert args.lvlm == (variant == 'full')
@@ -379,7 +381,7 @@ if opts.resume_from:
 manifest = dict(created_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),
     experiment_type='ablation', task_types=opts.task_types, total_runs=len(plans), plans=plans,
     starts=checks, source_sha256=hashes, runner_sha256=sha(__file__),
-    episode_seconds=opts.episode_seconds, goal_radius_m=6, waypoint_radius_m=3,
+    episode_seconds=opts.episode_seconds, goal_radius_m=6, waypoint_radius_m=waypoint_radius,
     episode_wall_timeout_s=opts.episode_wall_timeout, data_timeout_s=60, auto_timeout_s=900,
     paper='https://arxiv.org/html/2509.23563v1', paper_exact_reproduction=False,
     pose_provenance='deterministic geometry selection; author coordinates unavailable',
@@ -518,7 +520,7 @@ try:
         required=dict(scene=plan['scene'],task=plan['task'],task_type=plan['task_type'],variant=plan['variant'],
             pose=plan['pose'],seed=opts.seed,experiment_type='ablation',comparison=False,
             annotation_sha256=plan['annotation_sha256'],target_count=plan['target_count'],
-            episode_seconds=opts.episode_seconds,episode_wall_timeout_s=opts.episode_wall_timeout,goal_radius_m=6,waypoint_radius_m=3,
+            episode_seconds=opts.episode_seconds,episode_wall_timeout_s=opts.episode_wall_timeout,goal_radius_m=6,waypoint_radius_m=waypoint_radius,
             scene_resources=manifest['scene_resources'][plan['scene']],
             macvo_enabled=True, random_walk_enabled=True)
         matching=all(result.get(k)==v for k,v in required.items())

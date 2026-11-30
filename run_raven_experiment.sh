@@ -24,7 +24,7 @@ AUTO_PLAN=true
 ENABLE_EVALUATION=true
 EPISODE_SECONDS=600              # 导航确认后的仿真秒数
 GOAL_RADIUS=6                    # 真实目标包围盒评分半径；本地验证配置，非论文公布值
-WAYPOINT_RADIUS=3                # 作者原版体素导航阈值；保持原算法，独立于评分半径
+WAYPOINT_RADIUS=5                # 体素航点到达距离；作者原版为 3 米，5 米为调整实验，独立于评分半径
 
 ENABLE_VRAM_PROTECTION=false      # true 开启显存保护；false 关闭；仅在 ENABLE_EVALUATION=true 时生效
 MIN_FREE_VRAM=512                # 开启保护时的空闲显存阈值（MiB）；持续低于阈值触发退出
