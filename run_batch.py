@@ -223,6 +223,8 @@ parser.add_argument('--preview', action='store_true', help='输出完整计划�
 parser.add_argument('--headless', action='store_true', default=HEADLESS, help='不显示 Isaac 观察窗口；保留传感器与 RViz')
 parser.add_argument('--limit-runs', type=int, help='筛选完成后，只执行前 N 轮')
 parser.add_argument('--resume-from', type=Path, help='严格检查来源；旧结果不重新标记为当前配置')
+parser.add_argument('--continue-on-review', action='store_true',
+    help='导航待复核轮次保留为无效，清理成功后继续；不改变算法或有效成绩判定')
 opts = parser.parse_args()
 if opts.all:
     if opts.tasks:
@@ -350,34 +352,48 @@ previous = None
 if opts.resume_from:
     previous_dir = opts.resume_from.resolve()
     previous = json.loads((previous_dir/'manifest.json').read_text())
-    # Only this diagnosed infrastructure correction may differ. Never reuse
-    # results across changed policies, tasks, starts, annotations or scene assets.
-    allowed_changes = {'launch_raven_console.py', 'raven_experiment_recorder.py',
-        *('AirStack/simulation/isaac-sim/launch_scripts/'+scene+'_Launch.py' for scene in checks)}
+    # Only orchestration may differ. All previously tracked runtime/scoring
+    # sources must remain identical before an episode can be reused.
     for name, digest in previous['source_sha256'].items():
-        if name not in allowed_changes and hashes.get(name) != digest:
+        if name != 'run_batch.py' and hashes.get(name) != digest:
             raise RuntimeError('Cannot carry results across changed source: '+name)
-    assert previous['starts'] == checks
-    old_plans = {p['run_name']: p for p in previous['plans']}
+    for scene, old_check in previous['starts'].items():
+        if scene in checks and old_check != checks[scene]:
+            raise RuntimeError('Cannot carry results across changed starts: '+scene)
+    for key, expected in dict(episode_seconds=opts.episode_seconds,
+            episode_wall_timeout_s=opts.episode_wall_timeout,
+            goal_radius_m=6, waypoint_radius_m=waypoint_radius, seed=opts.seed).items():
+        if previous.get(key) != expected:
+            raise RuntimeError('Cannot carry results across changed setting: '+key)
+    if previous.get('runtime_profile', {}).get('headless') != opts.headless:
+        raise RuntimeError('Cannot carry results across changed display configuration')
+    def episode_key(plan):
+        return json.dumps({k: plan[k] for k in
+            ('scene','task','task_type','variant','pose','seed','annotation_sha256','target_count')},
+            sort_keys=True)
+    current_plans = {episode_key(plan): plan for plan in plans}
+    old_plans = {plan['run_name']: plan for plan in previous['plans']}
     for row in json.loads((previous_dir/'summary.json').read_text()):
         if not row.get('valid_episode'):
             continue
-        plan = next((p for p in plans if p['run_name'] == row['run_name']), None)
+        old_name = row['run_name']
+        plan = current_plans.get(episode_key(old_plans[old_name]))
         if plan is None:
             continue
-        assert all(old_plans[plan['run_name']][k] == plan[k] for k in
-            ('scene','task','task_type','variant','pose','seed','annotation_sha256','target_count'))
-        result_path = Path(row.get('result_file') or previous_dir/plan['run_name']/'result.json')
-        old_digest = previous.get('continuation',{}).get('result_sha256',{}).get(plan['run_name'])
+        result_path = Path(row.get('result_file') or previous_dir/old_name/'result.json')
+        old_digest = previous.get('continuation',{}).get('result_sha256',{}).get(old_name)
         if old_digest:
             assert sha(result_path) == old_digest, 'Carried result was modified: '+str(result_path)
         result = json.loads(result_path.read_text())
         assert result.get('cleanup_ok') is True and result['status'] in ('all_goals_reached','budget_exhausted')
         assert all(result[k] == previous[k] for k in ('episode_seconds','episode_wall_timeout_s','goal_radius_m','waypoint_radius_m'))
-        carried[plan['run_name']] = dict(row, result_file=str(result_path),
+        assert all(result[k] == plan[k] for k in ('scene','task','task_type','variant','pose','seed','annotation_sha256','target_count'))
+        carried[plan['run_name']] = dict(row, run_name=plan['run_name'], result_file=str(result_path),
+            source_run_name=row.get('source_run_name',old_name),
             source_batch=row.get('source_batch',str(previous_dir)),
-            runtime_profile_id='legacy-'+result_path.parent.parent.name,
-            sensor_validation=('continuous stereo and local-planner health' if result.get('required_sensor_streams') == list(records.NAVIGATION_SENSOR_KEYS) else 'legacy: continuous stereo health was not recorded'))
+            runtime_profile_id=row.get('runtime_profile_id','legacy-'+result_path.parent.parent.name),
+            sensor_validation=row.get('sensor_validation','see original session records'))
+
 manifest = dict(created_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),
     experiment_type='ablation', task_types=opts.task_types, total_runs=len(plans), plans=plans,
     starts=checks, source_sha256=hashes, runner_sha256=sha(__file__),
@@ -401,7 +417,8 @@ manifest = dict(created_at=datetime.datetime.now(datetime.timezone.utc).isoforma
         note='Carried results retain their original source and execution profile. Group statistics separate profiles; old runs are not relabeled as having used this performance fix.'),
     budget_provenance='Local configured simulation budget and wall watchdog, not author-published values; 600-second prefix also recorded when available',
     tasks_provenance='Paper appendix Table A.3, bio toilet annotation alias biotoilet',
-    execution='one isolated episode at a time; Type I then II; reset scene/map each episode; retain failures, continue only after verified cleanup; halt immediately on navigation review or missing execution evidence; halt on 3 other consecutive infrastructure/validation failures')
+    continue_on_review=opts.continue_on_review,
+    execution='one isolated episode at a time; reset scene/map each episode; retain invalid episodes; continue only after verified cleanup; navigation-review continuation is explicit; halt on missing execution evidence or 3 consecutive infrastructure/validation failures')
 if opts.preview:
     print(json.dumps(manifest, ensure_ascii=False, indent=2))
     raise SystemExit(0)
@@ -541,14 +558,15 @@ try:
         print('[END]',current,row['status'],'valid=',row['valid_episode'],flush=True)
         if not row['valid_episode']:
             row['failure_detail']=result.get('detail') or 'validation mismatch; inspect run records'
-        infrastructure_failure = not row['valid_episode'] and row['status'] not in ('flight_state_changed','mode_changed')
+        review_continuation = opts.continue_on_review and row['status'] == 'navigation_review_required'
+        infrastructure_failure = not row['valid_episode'] and not review_continuation and row['status'] not in ('flight_state_changed','mode_changed')
         consecutive_invalid = consecutive_invalid + 1 if infrastructure_failure else 0
         row['progress_600s'] = result.get('budget_checkpoint_600s',{}).get('progress') if row['valid_episode'] else None
         row['checkpoint_600_status'] = result.get('budget_checkpoint_600s',{}).get('status')
         save()
         if not result.get('cleanup_ok'):
             raise RuntimeError('Cleanup not confirmed; refusing overlapping experiments: '+str(path.parent))
-        if (row['status'] == 'navigation_review_required' or
+        if ((row['status'] == 'navigation_review_required' and not opts.continue_on_review) or
                 (row['status'] in ('all_goals_reached','budget_exhausted') and
                  result.get('navigation_execution',{}).get('confirmed') is not True)):
             row['failure_detail'] = result.get('detail') or 'Actual local trajectory plus displacement not confirmed'
