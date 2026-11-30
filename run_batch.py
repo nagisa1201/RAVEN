@@ -431,7 +431,7 @@ opts.output.mkdir(parents=True, exist_ok=False)
 records.atomic_json(opts.output/'manifest.json', manifest)
 (opts.output/'runner_snapshot.py').write_text(Path(__file__).read_text())
 (opts.output/'batch.pid').write_text(str(os.getpid())+'\n')
-rows=[dict(run_name=p['run_name'], scene=p['scene'], task=p['task'], task_type=p['task_type'],
+rows=[dict(run_name=p['run_name'], source_run_name=p['run_name'], scene=p['scene'], task=p['task'], task_type=p['task_type'],
     start_id=p['start_id'], variant=p['variant'], seed=opts.seed,
     scene_resources=manifest['scene_resources'][p['scene']]['status'],
     status='not_run', valid_episode=False, observed_behavior=None, failure_detail=None, exit_code=None, reached_count=None,
