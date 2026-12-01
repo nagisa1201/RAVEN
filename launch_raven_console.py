@@ -675,7 +675,8 @@ class Console:
         self.repeated_notices = {}
         self.lvlm_ready = False
         self.recorder_ready = False
-        self.low_memory_since = None
+        self.low_memory_since = {}
+        self.gpu_assignment = {}
         self.run_dir = args.log_dir or (Path.home() / '.cache/raven/console' /
                                        datetime.datetime.now().strftime('%Y%m%d-%H%M%S-%f'))
         self.run_dir.mkdir(parents=True, exist_ok=True)
@@ -779,18 +780,19 @@ class Console:
                 self.lvlm_ready = True
             if label == 'GPU' and self.episode and not self.stopping:
                 columns = line.strip().split(',')
-                if len(columns) == 4:
+                if len(columns) == 5:
                     try:
-                        used, free = float(columns[1]), float(columns[2])
+                        gpu = columns[1].strip()
+                        used, free = float(columns[2]), float(columns[3])
                         self.episode.result['gpu_peak_used_mib'] = max(used, self.episode.result.get('gpu_peak_used_mib', 0))
                         if self.args.min_free_vram and free < self.args.min_free_vram:
-                            if self.low_memory_since is None:
-                                self.low_memory_since = time.monotonic()
-                                self.emit('ALERT', f'显存保护观察：free={free:.0f}MiB')
-                            elif time.monotonic()-self.low_memory_since >= 5:
-                                self.episode.finish('resource_limit', f'空闲显存持续低于 {self.args.min_free_vram}MiB')
+                            if gpu not in self.low_memory_since:
+                                self.low_memory_since[gpu] = time.monotonic()
+                                self.emit('ALERT', f'显存保护观察：GPU={gpu}, free={free:.0f}MiB')
+                            elif time.monotonic()-self.low_memory_since[gpu] >= 5:
+                                self.episode.finish('resource_limit', f'GPU={gpu} 空闲显存持续低于 {self.args.min_free_vram}MiB')
                         else:
-                            self.low_memory_since = None
+                            self.low_memory_since.pop(gpu, None)
                     except ValueError:
                         pass
             if 'CUDA out of memory' in line:
@@ -834,6 +836,72 @@ class Console:
         # the same ROS setup as the original launcher; docker exec needs no TTY.
         return cmd + [container, 'bash', '-ic', command]
 
+    def configure_cuda_devices(self):
+        # Placement only: leave model precision, weights and navigation math intact.
+        query = self.run(['nvidia-smi', '--query-gpu=index,uuid,memory.free',
+                          '--format=csv,noheader,nounits'], timeout=60)
+        devices = []
+        for line in query.stdout.splitlines():
+            index, uuid, free = [part.strip() for part in line.split(',')]
+            devices.append(dict(index=int(index), uuid=uuid, free_mib=float(free)))
+        if not devices:
+            raise RuntimeError('No NVIDIA GPU reported')
+        by_id = {str(d['index']): d for d in devices}
+        by_id.update({d['uuid']: d for d in devices})
+        reserved = set()
+        assignment = {}
+        for role, minimum in [('ray', 26*1024), ('sim', 12*1024), ('lvlm', 8*1024)]:
+            if role == 'lvlm' and not self.args.lvlm:
+                continue
+            requested = self.env.get('RAVEN_' + role.upper() + '_GPU', 'auto')
+            if requested != 'auto':
+                if requested not in by_id:
+                    raise RuntimeError('Unknown GPU for ' + role + ': ' + requested)
+                selected = by_id[requested]
+            elif len(devices) == 1:
+                selected = devices[0]
+                self.emit('SETUP', 'Single GPU: shared placement; long-run memory capacity is not guaranteed')
+            else:
+                candidates = [d for d in devices if d['uuid'] not in reserved and d['free_mib'] >= minimum]
+                if not candidates:
+                    raise RuntimeError(f'{role}: no separate GPU with {minimum} MiB free; stop before starting containers')
+                selected = max(candidates, key=lambda d: d['free_mib'])
+            assignment[role] = selected
+            reserved.add(selected['uuid'])
+        self.gpu_assignment = assignment
+        self.recorder.metadata['cuda_device_assignment'] = assignment
+        self.recorder.save()
+        self.emit('SETUP', 'CUDA device placement: ' + json.dumps(assignment))
+
+    def stop_container_verified(self, name):
+        # Docker may time out before containerd delivers the exit event.
+        initial = self.inspect(name)
+        if initial is None:
+            return name, 1, 'Container missing; final state not verified'
+        container_id = initial['Id']
+        try:
+            result = self.run(['docker', 'stop', '-t', '15', container_id], timeout=35, check=False)
+            error = result.stderr.strip()
+        except Exception as exc:
+            error = str(exc)
+        deadline = time.monotonic() + 90
+        while True:
+            try:
+                current = self.inspect(name)
+                if current is None:
+                    return name, 1, 'Container disappeared; final state not verified: ' + error
+                if current['Id'] != container_id:
+                    return name, 1, 'Container was replaced during cleanup'
+                state = current['State']
+                if (not state['Running'] and not state.get('Restarting') and
+                        state.get('Pid') == 0 and state.get('Status') in ('exited', 'dead', 'created')):
+                    return name, 0, error
+            except Exception as exc:
+                error = str(exc)
+            if time.monotonic() >= deadline:
+                return name, 1, 'Exit state not confirmed within cleanup deadline: ' + error
+            time.sleep(1)
+
     def setup(self):
         commands = method_commands(self.args)
         # Load trusted local .env, then override only this run; never rewrite it.
@@ -843,6 +911,7 @@ class Console:
         self.env.update(ISAAC_SIM_SCRIPT_NAME=self.args.env + '_Launch.py', AUTOLAUNCH='false',
                         ISAAC_SIM_USE_STANDALONE='true', PLAY_SIM_ON_START='true', NUM_ROBOTS='1')
         self.run(['docker', 'info', '--format', '{{.DockerRootDir}}'])
+        self.configure_cuda_devices()
         project = self.env.get('COMPOSE_PROJECT_NAME', 'airstack')
         # Discover robot container from Compose labels; don't assume its generated name.
         robots = self.run(['docker', 'ps', '-a', '--filter', 'label=com.docker.compose.project=' + project,
@@ -898,7 +967,8 @@ class Console:
             self.start_aux(LVLM, 'lvlm:latest', ROOT / 'LVLM', '/app')
             # Cache lives on /home. Transformers must not use the image's old /app/cache path.
             self.spawn('LVLM', self.exec_cmd(LVLM, commands['lvlm'],
-                {'HF_HOME': '/root/.cache/huggingface', 'TRANSFORMERS_CACHE': '/root/.cache/huggingface/hub',
+                {'CUDA_VISIBLE_DEVICES': self.gpu_assignment['lvlm']['uuid'],
+                 'HF_HOME': '/root/.cache/huggingface', 'TRANSFORMERS_CACHE': '/root/.cache/huggingface/hub',
                  'PYTORCH_CUDA_ALLOC_CONF': 'expandable_segments:True'}, workdir='/app'))
             deadline = time.monotonic() + self.args.auto_timeout
             while not self.lvlm_ready:
@@ -914,19 +984,23 @@ class Console:
         scene = '/isaac-sim/AirStack/simulation/isaac-sim/launch_scripts/' + self.args.env + '_Launch.py'
         offline_kit = ' --/app/extensions/registryEnabled=false' if self.env.get('RAVEN_OFFLINE') == '1' else ''
         isaac_env = {'PLAY_SIM_ON_START': 'true', 'RAVEN_HEADLESS': '1' if self.args.low_vram else '0',
-                     'RAVEN_SIM_MULTI_GPU': self.env.get('RAVEN_SIM_MULTI_GPU', '0')}
+                     'RAVEN_SIM_MULTI_GPU': self.env.get('RAVEN_SIM_MULTI_GPU', '0'),
+                     'RAVEN_SIM_GPU': str(self.gpu_assignment['sim']['index'])}
         self.spawn('ISAAC', self.exec_cmd('isaac-sim',
                    'run_isaac_python ' + shlex.quote(scene) +
-                   ' --ext-folder /isaac-sim/.local/share/ov/data/documents/Kit/shared/exts' + offline_kit,
+                   ' --ext-folder /isaac-sim/.local/share/ov/data/documents/Kit/shared/exts' +
+                   ' --/crashreporter/preserveDump=true' + offline_kit,
                    isaac_env))
         launch = shlex.join(['ros2', 'launch', self.env.get('ROBOT_LAUNCH_PACKAGE', 'robot_bringup'),
                              self.env.get('ROBOT_LAUNCH_FILE', 'robot.launch.xml')])
         self.spawn('ROBOT', self.exec_cmd(robot,
                    ('' if self.args.skip_build else 'bws && ') + 'sws && exec ' + launch,
-                   {'RAVEN_ENABLE_MACVO': 'false' if self.args.disable_macvo else 'true',
+                   {'CUDA_VISIBLE_DEVICES': self.gpu_assignment['sim']['uuid'],
+                    'RAVEN_ENABLE_MACVO': 'false' if self.args.disable_macvo else 'true',
                     'RAVEN_ENABLE_RANDOM_WALK': 'true' if self.args.keep_random_walk else 'false'}))
         self.emit('SETUP', f'方法={METHODS[self.args.method]}，MACVO={not self.args.disable_macvo}，随机规划器={self.args.keep_random_walk}。')
         ray_env = {
+            'CUDA_VISIBLE_DEVICES': self.gpu_assignment['ray']['uuid'],
             'RAVEN_METHOD': self.args.method,
             'RAVEN_ABLATION': self.args.ablation or 'full',
             'RAVEN_WAYPOINT_RADIUS': str(self.args.waypoint_radius),
@@ -940,8 +1014,9 @@ class Console:
         if self.args.low_vram:
             self.emit('SETUP', 'LOW_VRAM: Isaac 无观察窗口、关闭视口刷新；RayFronts expandable_segments=True；此开关不调整传感器配置。')
         if self.args.low_vram or self.episode:
-            self.emit('GPU', '列顺序：采样时间, 已用显存(MiB), 空闲显存(MiB), GPU利用率(%)')
-            self.spawn('GPU', ['nvidia-smi', '--query-gpu=timestamp,memory.used,memory.free,utilization.gpu',
+            self.emit('GPU', '列顺序：采样时间, GPU UUID, 已用显存(MiB), 空闲显存(MiB), GPU利用率(%)')
+            self.spawn('GPU', ['nvidia-smi', '-i', ','.join(sorted({d['uuid'] for d in self.gpu_assignment.values()})),
+                               '--query-gpu=timestamp,uuid,memory.used,memory.free,utilization.gpu',
                                '--format=csv,noheader,nounits', '-l', '2'])
         self.spawn('ANNOTATION', self.exec_cmd(RAY, 'exec python3 -u annotation_viz.py',
                                               workdir='/workspace/RayFronts'))
@@ -1012,20 +1087,14 @@ class Console:
                 os.killpg(setup.pid, signal.SIGKILL)
         if self.containers:
             self.emit('STOP', '停止本次容器（保留镜像/数据）：' + ', '.join(self.containers))
-            def stop(name):
-                try:
-                    result = self.run(['docker', 'stop', '-t', '15', name], timeout=30, check=False)
-                    return name, result.returncode, result.stderr.strip()
-                except Exception as exc:
-                    return name, 1, str(exc)
             with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-                futures = [pool.submit(stop, name) for name in self.containers]
+                futures = [pool.submit(self.stop_container_verified, name) for name in self.containers]
                 while any(not f.done() for f in futures):
                     self.pump()
                 for future in futures:
                     name, code, error = future.result()
                     cleanup_ok = cleanup_ok and code == 0
-                    self.emit('STOP', name + (' 已停止' if code == 0 else ' 停止失败: ' + error))
+                    self.emit('STOP', name + ((' 已核实停止' + ('（此前 Docker 报错：' + error + '）' if error else '')) if code == 0 else ' 停止失败: ' + error))
         for proc in self.children.values():
             if proc.poll() is None:
                 os.killpg(proc.pid, signal.SIGTERM)

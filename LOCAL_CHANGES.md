@@ -175,3 +175,12 @@ Progress 按真实目标实例去重计数。评分条件是估计位置到真�
 - 2026-11-19 14:14:54 启动的 ConstructionSite 轮次最终因 600 秒仿真预算耗尽结束，Progress 0/1；这不是成功导航验证。该轮进程在上述显存优化写入前启动，不能用它证明新算子已经通过整轮验证。
 
 不上传本机 Docker 数据、镜像、模型缓存、编译产物、实验原始日志或凭据。仓库文件之外的驱动、Docker data-root、系统依赖和容器内手工状态不会随 Git 迁移；新机器应重新准备和构建。
+
+
+## 2026-12-01: interrupted ablation runtime fixes
+
+- Assign RayFronts, Isaac/MACVO and LVLM to separate GPUs on multi-GPU hosts; record physical UUIDs and free-memory checks. Overrides: RAVEN_RAY_GPU, RAVEN_SIM_GPU, RAVEN_LVLM_GPU (physical index or UUID). Single-GPU hosts still share memory with an explicit warning. This does not pool GPU memory or change model precision, sensor settings, navigation scores or similarity calculations.
+- FrontierBehavior now retains the current waypoint when height filtering/DBSCAN yields no candidates. Normal candidate clustering, ranking and random selection are unchanged; old and new outputs were compared with identical input and seed.
+- After docker stop returns, verify the same container ID is stopped with PID 0, waiting up to 90 additional seconds for a delayed containerd exit event. Never restart the Docker daemon or kill unrelated jobs.
+- Keep Isaac crash dumps for investigation. The libomni.usd native crash is not yet root-caused or certified fixed. Continuous collision-only candidate sets remain review cases; no recovery/navigation algorithm was added.
+- --resume-runtime-fixes explicitly permits these listed source changes while preserving old valid results with their original runtime profiles and hashes. Results from before/after these fixes must remain identifiable; prior invalid attempts remain recorded.

@@ -223,6 +223,7 @@ parser.add_argument('--preview', action='store_true', help='输出完整计划�
 parser.add_argument('--headless', action='store_true', default=HEADLESS, help='不显示 Isaac 观察窗口；保留传感器与 RViz')
 parser.add_argument('--limit-runs', type=int, help='筛选完成后，只执行前 N 轮')
 parser.add_argument('--resume-from', type=Path, help='严格检查来源；旧结果不重新标记为当前配置')
+parser.add_argument('--resume-runtime-fixes', action='store_true', help='显式保留旧版本有效记录；只允许已列明的设备分配/空候选/清理兼容修复，分开统计版本')
 parser.add_argument('--continue-on-review', action='store_true',
     help='导航待复核轮次保留为无效，清理成功后继续；不改变算法或有效成绩判定')
 opts = parser.parse_args()
@@ -349,14 +350,17 @@ for scene, report in checks.items():
         raise RuntimeError('场景资源与已检查起点版本不符: ' + scene)
 carried = {}
 previous = None
+resume_source_changes = {}
 if opts.resume_from:
     previous_dir = opts.resume_from.resolve()
     previous = json.loads((previous_dir/'manifest.json').read_text())
-    # Only orchestration may differ. All previously tracked runtime/scoring
-    # sources must remain identical before an episode can be reused.
+    runtime_fix_sources = {'launch_raven_console.py', 'RayFronts/rayfronts/behaviors/frontier_behavior.py',
+        *('AirStack/simulation/isaac-sim/launch_scripts/'+s+'_Launch.py' for s in checks)}
     for name, digest in previous['source_sha256'].items():
         if name != 'run_batch.py' and hashes.get(name) != digest:
-            raise RuntimeError('Cannot carry results across changed source: '+name)
+            if not opts.resume_runtime_fixes or name not in runtime_fix_sources:
+                raise RuntimeError('Cannot carry results across changed source: '+name)
+            resume_source_changes[name] = dict(previous=digest, current=hashes.get(name))
     for scene, old_check in previous['starts'].items():
         if scene in checks and old_check != checks[scene]:
             raise RuntimeError('Cannot carry results across changed starts: '+scene)
@@ -408,9 +412,9 @@ manifest = dict(created_at=datetime.datetime.now(datetime.timezone.utc).isoforma
     method='raven', behavior_classes=behavior_classes, seed=opts.seed,
     macvo_enabled=True, random_walk_enabled=True,
     scene_resources={s: records.scene_resource_status(s) for s in checks},
-    runtime_profile={'active_gpu':'auto_for_display', 'RAVEN_SIM_MULTI_GPU':'0', 'headless':opts.headless, 'isaac_cpu_limit':None, 'pegasus_cpu_io':'cached NumPy physics tensors and batched wrenches', 'physics_fabric':True, 'physics_worker_threads':0, 'planner_opengl':'NVIDIA EGL', 'observer':'RViz retained; Isaac viewport absent only with --headless'},
+    runtime_profile={'active_gpu':'explicit free-memory-based assignment recorded in each session', 'RAVEN_SIM_MULTI_GPU':'0', 'headless':opts.headless, 'isaac_cpu_limit':None, 'pegasus_cpu_io':'cached NumPy physics tensors and batched wrenches', 'physics_fabric':True, 'physics_worker_threads':0, 'planner_opengl':'NVIDIA EGL', 'observer':'RViz retained; Isaac viewport absent only with --headless'},
     sensor_validation='Stereo readiness plus planner heartbeat; actual local trajectory messages and spatial displacement required for execution confirmation; persistent no-trajectory hover stops for review',
-    continuation=dict(previous_batch=str(opts.resume_from.resolve()) if opts.resume_from else None,
+    continuation=dict(runtime_fix_source_changes=resume_source_changes, previous_batch=str(opts.resume_from.resolve()) if opts.resume_from else None,
         carried_run_names=list(carried), previous_manifest_sha256=sha(opts.resume_from/'manifest.json') if opts.resume_from else None,
         result_sha256={name:sha(row['result_file']) for name,row in carried.items()},
         newly_tracked_sources=sorted(set(hashes)-set(previous['source_sha256'])) if previous else [],
