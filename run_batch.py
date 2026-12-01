@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -223,6 +224,13 @@ parser.add_argument('--preview', action='store_true', help='输出完整计划�
 parser.add_argument('--headless', action='store_true', default=HEADLESS, help='不显示 Isaac 观察窗口；保留传感器与 RViz')
 parser.add_argument('--limit-runs', type=int, help='筛选完成后，只执行前 N 轮')
 parser.add_argument('--resume-from', type=Path, help='严格检查来源；旧结果不重新标记为当前配置')
+parser.add_argument('--resume-in-place', action='store_true', help='在 --resume-from 同一目录续跑，保留有效结果')
+parser.add_argument('--consolidate-results', action='store_true', help='将复用的有效结果完整复制到本批次目录，保留原始来源')
+retry_options = parser.add_mutually_exclusive_group()
+retry_options.add_argument('--retry-invalid', dest='retry_invalid', action='store_true', help='异常记录清理后无限重试当前组合（默认），有效完成才进入下一组')
+retry_options.add_argument('--no-retry-invalid', dest='retry_invalid', action='store_false', help='保留旧的异常停止/跳过行为')
+parser.set_defaults(retry_invalid=True)
+parser.add_argument('--retry-delay-seconds', type=float, default=30, help='重试退避初始秒数，逐步增加至最多 300 秒')
 parser.add_argument('--resume-runtime-fixes', action='store_true', help='显式保留旧版本有效记录；只允许已列明的设备分配/空候选/清理兼容修复，分开统计版本')
 parser.add_argument('--continue-on-review', action='store_true',
     help='导航待复核轮次保留为无效，清理成功后继续；不改变算法或有效成绩判定')
@@ -237,7 +245,7 @@ for label, selected, allowed in [
         ('starts', opts.starts, ['P1', 'P2', 'P3']), ('variants', opts.variants, variants)]:
     if not selected or set(selected) - set(allowed) or len(selected) != len(set(selected)):
         parser.error('--' + label + ' / SELECT_* 必须是有效且不重复的非空列表')
-for value, label in [(opts.episode_seconds, 'episode-seconds'), (opts.episode_wall_timeout, 'episode-wall-timeout')]:
+for value, label in [(opts.episode_seconds, 'episode-seconds'), (opts.episode_wall_timeout, 'episode-wall-timeout'), (opts.retry_delay_seconds, 'retry-delay-seconds')]:
     if not math.isfinite(value) or value <= 0:
         parser.error('--' + label + ' 必须是有限正数')
 if not 0 <= opts.seed < 2**32:
@@ -246,6 +254,8 @@ root = opts.root.expanduser().resolve()
 if opts.output is None:
     opts.output = Path.home() / 'nagisa' / 'raven-experiments' / ('ablation-' + datetime.datetime.now().strftime('%Y%m%d_%H%M%S_%f'))
 opts.output = opts.output.expanduser().resolve()
+if opts.resume_in_place and (not opts.resume_from or opts.output != opts.resume_from.expanduser().resolve()):
+    parser.error('--resume-in-place 要求 --output 与 --resume-from 指向同一个批次目录')
 if opts.output.is_relative_to(root):
     parser.error('实验数据目录必须位于仓库外，避免把结果提交到 Git')
 stop_marker = opts.output.parent / ('STOP-' + opts.output.name)
@@ -349,6 +359,7 @@ for scene, report in checks.items():
     if records.scene_resource_status(scene).get('source_usd_sha256') != report['scene_usd_sha256']:
         raise RuntimeError('场景资源与已检查起点版本不符: ' + scene)
 carried = {}
+previous_attempts = {}
 previous = None
 resume_source_changes = {}
 if opts.resume_from:
@@ -378,6 +389,15 @@ if opts.resume_from:
     current_plans = {episode_key(plan): plan for plan in plans}
     old_plans = {plan['run_name']: plan for plan in previous['plans']}
     for row in json.loads((previous_dir/'summary.json').read_text()):
+        if opts.resume_in_place:
+            old_plan = old_plans.get(row['run_name'])
+            if old_plan is not None:
+                current_plan = current_plans.get(episode_key(old_plan))
+                if current_plan is not None:
+                    previous_attempts[current_plan['run_name']] = dict(
+                        attempt_count=row.get('attempt_count', int(row.get('exit_code') is not None)),
+                        retry_count=row.get('retry_count', 0) + int(opts.retry_invalid and
+                            not row.get('valid_episode') and row.get('exit_code') is not None))
         if not row.get('valid_episode'):
             continue
         old_name = row['run_name']
@@ -422,7 +442,14 @@ manifest = dict(created_at=datetime.datetime.now(datetime.timezone.utc).isoforma
     budget_provenance='Local configured simulation budget and wall watchdog, not author-published values; 600-second prefix also recorded when available',
     tasks_provenance='Paper appendix Table A.3, bio toilet annotation alias biotoilet',
     continue_on_review=opts.continue_on_review,
-    execution='one isolated episode at a time; reset scene/map each episode; retain invalid episodes; continue only after verified cleanup; navigation-review continuation is explicit; halt on missing execution evidence or 3 consecutive infrastructure/validation failures')
+    retry_policy=dict(enabled=opts.retry_invalid, max_attempts=None if opts.retry_invalid else 1,
+        discard_invalid_episode_files=opts.retry_invalid, initial_delay_s=opts.retry_delay_seconds,
+        maximum_delay_s=300, successful_partial_budget_results_are_not_retried=True),
+    execution=('one isolated episode at a time; reset scene/map and use identical settings on every retry; '
+        'verify cleanup before deleting invalid attempt files; retry until valid, including valid partial/zero scores; '
+        'preserve attempt counts and original provenance' if opts.retry_invalid else
+        'one isolated episode at a time; retain invalid episodes; continue only after verified cleanup; '
+        'navigation-review continuation is explicit; halt on 3 consecutive infrastructure/validation failures'))
 if opts.preview:
     print(json.dumps(manifest, ensure_ascii=False, indent=2))
     raise SystemExit(0)
@@ -431,11 +458,38 @@ for name in ('isaac-sim','airstack-robot-1','rayfronts_container','lvlm_containe
     check=subprocess.run(['docker','inspect','--format','{{.State.Running}}',name],capture_output=True,text=True)
     assert check.returncode != 0 or check.stdout.strip() != 'true', 'Unexpected active experiment: '+name
 lock = launch.open_run_lock()
-opts.output.mkdir(parents=True, exist_ok=False)
+opts.output.mkdir(parents=True, exist_ok=opts.resume_in_place)
+if opts.resume_in_place:
+    # Preserve the former manifest in the same file, including old runtime hashes.
+    manifest['continuation']['previous_manifest'] = previous
+if opts.consolidate_results:
+    for name, row in carried.items():
+        source = Path(row['result_file']).resolve().parent
+        target = opts.output/name
+        if source != target.resolve():
+            if target.exists() or target.is_symlink():
+                # A prior import may have finished just before a batch interruption.
+                source_files = {p.relative_to(source): p for p in source.rglob('*') if p.is_file()}
+                target_files = {p.relative_to(target): p for p in target.rglob('*') if p.is_file()}
+                if (target.is_symlink() or source_files.keys() != target_files.keys() or
+                        any(sha(p) != sha(target_files[name]) for name,p in source_files.items())):
+                    raise RuntimeError('Refusing to overwrite an existing result directory: '+str(target))
+            else:
+                staging = opts.output/('.import-'+name)
+                if staging.is_symlink():
+                    raise RuntimeError('Unexpected import symlink: '+str(staging))
+                if staging.exists():
+                    shutil.rmtree(staging)
+                shutil.copytree(source, staging)
+                assert sha(staging/'result.json') == manifest['continuation']['result_sha256'][name]
+                staging.rename(target)
+            row['origin_result_file'] = row.get('origin_result_file') or str(source/'result.json')
+            row['result_file'] = str(target/'result.json')
 records.atomic_json(opts.output/'manifest.json', manifest)
 (opts.output/'runner_snapshot.py').write_text(Path(__file__).read_text())
 (opts.output/'batch.pid').write_text(str(os.getpid())+'\n')
 rows=[dict(run_name=p['run_name'], source_run_name=p['run_name'], scene=p['scene'], task=p['task'], task_type=p['task_type'],
+    origin_result_file=None, attempt_count=0, retry_count=0,
     start_id=p['start_id'], variant=p['variant'], seed=opts.seed,
     scene_resources=manifest['scene_resources'][p['scene']]['status'],
     status='not_run', valid_episode=False, observed_behavior=None, failure_detail=None, exit_code=None, reached_count=None,
@@ -443,8 +497,11 @@ rows=[dict(run_name=p['run_name'], source_run_name=p['run_name'], scene=p['scene
     path_length_m=None, result_file=str(opts.output/p['run_name']/'result.json')) for p in plans]
 for row in rows:
     row.update(source_batch=str(opts.output), runtime_profile_id=opts.output.name, sensor_validation='continuous stereo and local-planner health')
+    row.update(previous_attempts.get(row['run_name'], {}))
     if row['run_name'] in carried:
         row.update(carried[row['run_name']])
+        row['attempt_count'] = max(1, row['attempt_count'])
+templates = {row['run_name']: dict(row) for row in rows if not row['valid_episode']}
 def save():
     records.save_comparison_summary(opts.output, rows)
     grouped={}
@@ -462,12 +519,16 @@ def save():
             mean_progress_valid_only=sum(r['progress'] for r in valid)/len(valid) if valid else None,
             mean_progress_600s_valid_only=sum(prefix)/len(prefix) if prefix else None,
             missing_resources=manifest['scene_resources'][scene]['status'],
-            note='Invalid episodes remain explicitly reported, never converted to navigation failure or omitted from counts'))
+            attempts_total=sum(r['attempt_count'] for r in group),
+            retries_total=sum(r['retry_count'] for r in group),
+            note=('Invalid attempt files are discarded; retry counts remain visible. Valid budget-exhausted partial/zero scores are retained.'
+                if opts.retry_invalid else 'Invalid episodes remain explicitly reported, never converted to navigation failure or omitted from counts')))
     records.atomic_json(opts.output/'summary_by_group.json', group_rows)
     records.atomic_json(opts.output/'batch_status.json', dict(
         updated_at=datetime.datetime.now(datetime.timezone.utc).isoformat(), pid=os.getpid(),
         completed=sum(r['valid_episode'] for r in rows), attempted=sum(r['exit_code'] is not None for r in rows),
         failed=sum(r['exit_code'] is not None and not r['valid_episode'] for r in rows), total=len(rows),
+        attempts_total=sum(r['attempt_count'] for r in rows), retries_total=sum(r['retry_count'] for r in rows),
         current_run=current, state=batch_state, error=error, stop_marker=str(stop_marker)))
 child=None
 current=None
@@ -477,11 +538,125 @@ save()
 def interrupted(signum, frame):
     raise KeyboardInterrupt
 signal.signal(signal.SIGTERM, interrupted)
+
+def retry_wait(seconds):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if stop_marker.exists():
+            raise KeyboardInterrupt
+        time.sleep(min(1, max(0, deadline-time.monotonic())))
+
+def wait_until_containers_stopped():
+    # Read-only verification: never kill another job or restart the Docker daemon.
+    while True:
+        pending = []
+        for name in ('isaac-sim', 'airstack-robot-1', 'rayfronts_container', 'lvlm_container'):
+            try:
+                check = subprocess.run(['docker', 'inspect', name], capture_output=True, text=True, timeout=15)
+                if check.returncode:
+                    if 'No such object:' not in check.stderr and 'No such container:' not in check.stderr:
+                        pending.append(name)
+                    continue
+                state = json.loads(check.stdout)[0]['State']
+                if state['Running'] or state.get('Restarting') or state.get('Pid') != 0 or state.get('Status') not in ('exited','dead','created'):
+                    pending.append(name)
+            except (subprocess.TimeoutExpired, ValueError, KeyError, IndexError):
+                pending.append(name)
+        if not pending:
+            return
+        print('[WAIT-CLEANUP]', ','.join(pending), flush=True)
+        retry_wait(10)
+
+def discard_attempt(plan, row):
+    if row['valid_episode']:
+        raise RuntimeError('Refusing to discard a valid episode')
+    directory = opts.output/plan['run_name']
+    if directory.parent.resolve() != opts.output or directory.is_symlink():
+        raise RuntimeError('Unsafe retry result path: '+str(directory))
+    if Path(row['result_file']) != directory/'result.json':
+        raise RuntimeError('Refusing to remove another batch result')
+    if directory.exists():
+        shutil.rmtree(directory)
+    (opts.output/(plan['run_name']+'.launcher.log')).unlink(missing_ok=True)
+
+def execute_episode(plan, row):
+    global child
+    # Keep the first 128 KiB for failures before Console exists. Once started,
+    # Console owns bounded component logs and the complete telemetry stream.
+    launch_log=opts.output/(current+'.launcher.log')
+    with launch_log.open('w') as output:
+        child=subprocess.Popen(plan['command'],cwd=root,env=env,pass_fds=(lock.fileno(),),
+            stdout=subprocess.PIPE,stderr=subprocess.STDOUT,start_new_session=True)
+        def drain(pipe, target):
+            remaining=128*1024
+            for line in pipe:
+                decoded=line.decode(errors='replace')
+                if 'method=raven ablation=' in decoded and 'behaviors=' in decoded:
+                    row['observed_behavior']=decoded.strip()
+                if remaining:
+                    data=line[:remaining]
+                    try:
+                        target.write(data.decode(errors='replace'));target.flush();remaining-=len(data)
+                    except (OSError,ValueError):
+                        remaining=0  # Continue draining during signal cleanup even if log was closed
+            pipe.close()
+        reader=threading.Thread(target=drain,args=(child.stdout,output),daemon=True)
+        reader.start()
+        while child.poll() is None:
+            if stop_marker.exists(): raise KeyboardInterrupt
+            try:child.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                path=Path(row['result_file'])
+                result=json.loads(path.read_text()) if path.exists() else {}
+                for key in ('status','reached_count','progress','elapsed_sim_s','path_length_m'):
+                    if key in result:row[key]=result[key]
+                print('[RUNNING]',current,result.get('status','starting'),
+                      'sim=',result.get('elapsed_sim_s'),'K=',result.get('reached_count'),flush=True)
+                save()
+        row['exit_code']=child.returncode
+        reader.join()
+    child=None
+    path=Path(row['result_file'])
+    result=json.loads(path.read_text()) if path.is_file() else {}
+    for key in ('status','reached_count','target_count','progress','elapsed_sim_s','path_length_m'):
+        if key in result:row[key]=result[key]
+    session_path=path.parent/'session.json'
+    session=json.loads(session_path.read_text()) if session_path.is_file() else {}
+    required=dict(scene=plan['scene'],task=plan['task'],task_type=plan['task_type'],variant=plan['variant'],
+        pose=plan['pose'],seed=opts.seed,experiment_type='ablation',comparison=False,
+        annotation_sha256=plan['annotation_sha256'],target_count=plan['target_count'],
+        episode_seconds=opts.episode_seconds,episode_wall_timeout_s=opts.episode_wall_timeout,goal_radius_m=6,waypoint_radius_m=waypoint_radius,
+        scene_resources=manifest['scene_resources'][plan['scene']],
+        macvo_enabled=True, random_walk_enabled=True)
+    matching=all(result.get(k)==v for k,v in required.items())
+    log=path.parent/'RAYFRONTS.log'
+    behavior='method=raven ablation='+plan['variant']+' behaviors='+behavior_classes[plan['variant']]
+    actual_behavior=behavior in (row['observed_behavior'] or '') or any(behavior in line for part in path.parent.glob('RAYFRONTS.log*') for line in part.open(errors='replace'))
+    row['valid_episode']=(row['exit_code']==0 and result.get('cleanup_ok') is True and matching and
+        actual_behavior and session.get('simulator_execution',{}).get('multi_gpu') is False and
+        result.get('required_sensor_streams') == list(records.NAVIGATION_SENSOR_KEYS) and
+        all(result.get('navigation_sensor_health',{}).get(k,{}).get('valid') for k in records.NAVIGATION_SENSOR_KEYS) and
+        result.get('navigation_execution',{}).get('confirmed') is True and
+        session.get('simulator_execution',{}).get('headless') == opts.headless and
+        'NVIDIA' in session.get('local_planner_execution',{}).get('opengl_renderer', '') and
+        result.get('status') in ('all_goals_reached','budget_exhausted') and
+        session.get('ground_truth_status')=='available' and not session.get('recording_errors') and
+        session.get('counts',{}).get('odometry',0)>0 and (path.parent/'flight_overview.png').is_file())
+    return result
+
 consecutive_invalid=0
 try:
-    for plan,row in zip(plans,rows):
+    if opts.retry_invalid:
+        wait_until_containers_stopped()
+        for pending_plan, pending_row in zip(plans, rows):
+            if not pending_row['valid_episode']:
+                discard_attempt(pending_plan, pending_row)
+    plan_index = 0
+    while plan_index < len(plans):
+        plan, row = plans[plan_index], rows[plan_index]
         if stop_marker.exists(): raise KeyboardInterrupt
         if plan['run_name'] in carried:
+            plan_index += 1
             continue
         marker=root/'AirStack/scenes'/plan['scene']/'.raven-offline/READY'
         scene_usd=marker.parent.parent/(plan['scene']+'_Export.usd')
@@ -492,72 +667,30 @@ try:
             raise RuntimeError('Scene not ready; remaining episodes stay not_run: '+plan['scene'])
         if any(sha(root/p)!=digest for p,digest in hashes.items()):
             raise RuntimeError('Frozen source changed; refusing mixed-version experiment cohort')
-        if __import__('shutil').disk_usage(opts.output).free < 30*1024**3:
-            raise RuntimeError('Less than 30 GiB free; preserved results and stopped before next episode')
-        current=plan['run_name'];row['status']='starting';save()
+        current=plan['run_name']
+        while shutil.disk_usage(opts.output).free < 30*1024**3:
+            if not opts.retry_invalid:
+                raise RuntimeError('Less than 30 GiB free; preserved results and stopped before next episode')
+            batch_state='waiting_for_space';save()
+            print('[WAIT-SPACE] Less than 30 GiB free; preserving valid results', flush=True)
+            retry_wait(60)
+        wait_until_containers_stopped()
+        if opts.retry_invalid:
+            # Also removes an incomplete attempt left by an interrupted batch.
+            discard_attempt(plan, row)
+        batch_state='running';row['status']='starting';row['attempt_count']+=1;save()
         print('[START]',current,plan['task'],flush=True)
         env=dict(os.environ,RAVEN_CONSOLE_LOCK_FD=str(lock.fileno()),PYTHONUNBUFFERED='1',RAVEN_SIM_MULTI_GPU='0')
-        # Keep the first 128 KiB for failures before Console exists. Once started,
-        # Console owns bounded component logs and the complete telemetry stream.
-        launch_log=opts.output/(current+'.launcher.log')
-        with launch_log.open('w') as output:
-            child=subprocess.Popen(plan['command'],cwd=root,env=env,pass_fds=(lock.fileno(),),
-                stdout=subprocess.PIPE,stderr=subprocess.STDOUT,start_new_session=True)
-            def drain(pipe, target):
-                remaining=128*1024
-                for line in pipe:
-                    decoded=line.decode(errors='replace')
-                    if 'method=raven ablation=' in decoded and 'behaviors=' in decoded:
-                        row['observed_behavior']=decoded.strip()
-                    if remaining:
-                        data=line[:remaining]
-                        try:
-                            target.write(data.decode(errors='replace'));target.flush();remaining-=len(data)
-                        except (OSError,ValueError):
-                            remaining=0  # Continue draining during signal cleanup even if log was closed
-                pipe.close()
-            reader=threading.Thread(target=drain,args=(child.stdout,output),daemon=True)
-            reader.start()
-            while child.poll() is None:
-                if stop_marker.exists(): raise KeyboardInterrupt
-                try:child.wait(timeout=30)
-                except subprocess.TimeoutExpired:
-                    path=Path(row['result_file'])
-                    result=json.loads(path.read_text()) if path.exists() else {}
-                    for key in ('status','reached_count','progress','elapsed_sim_s','path_length_m'):
-                        if key in result:row[key]=result[key]
-                    print('[RUNNING]',current,result.get('status','starting'),
-                          'sim=',result.get('elapsed_sim_s'),'K=',result.get('reached_count'),flush=True)
-                    save()
-            row['exit_code']=child.returncode
-            reader.join(timeout=5)
-        child=None
-        path=Path(row['result_file'])
-        result=json.loads(path.read_text()) if path.is_file() else {}
-        for key in ('status','reached_count','target_count','progress','elapsed_sim_s','path_length_m'):
-            if key in result:row[key]=result[key]
-        session_path=path.parent/'session.json'
-        session=json.loads(session_path.read_text()) if session_path.is_file() else {}
-        required=dict(scene=plan['scene'],task=plan['task'],task_type=plan['task_type'],variant=plan['variant'],
-            pose=plan['pose'],seed=opts.seed,experiment_type='ablation',comparison=False,
-            annotation_sha256=plan['annotation_sha256'],target_count=plan['target_count'],
-            episode_seconds=opts.episode_seconds,episode_wall_timeout_s=opts.episode_wall_timeout,goal_radius_m=6,waypoint_radius_m=waypoint_radius,
-            scene_resources=manifest['scene_resources'][plan['scene']],
-            macvo_enabled=True, random_walk_enabled=True)
-        matching=all(result.get(k)==v for k,v in required.items())
-        log=path.parent/'RAYFRONTS.log'
-        behavior='method=raven ablation='+plan['variant']+' behaviors='+behavior_classes[plan['variant']]
-        actual_behavior=behavior in (row['observed_behavior'] or '') or any(behavior in line for part in path.parent.glob('RAYFRONTS.log*') for line in part.open(errors='replace'))
-        row['valid_episode']=(row['exit_code']==0 and result.get('cleanup_ok') is True and matching and
-            actual_behavior and session.get('simulator_execution',{}).get('multi_gpu') is False and
-            result.get('required_sensor_streams') == list(records.NAVIGATION_SENSOR_KEYS) and
-            all(result.get('navigation_sensor_health',{}).get(k,{}).get('valid') for k in records.NAVIGATION_SENSOR_KEYS) and
-            result.get('navigation_execution',{}).get('confirmed') is True and
-            session.get('simulator_execution',{}).get('headless') == opts.headless and
-            'NVIDIA' in session.get('local_planner_execution',{}).get('opengl_renderer', '') and
-            result.get('status') in ('all_goals_reached','budget_exhausted') and
-            session.get('ground_truth_status')=='available' and not session.get('recording_errors') and
-            session.get('counts',{}).get('odometry',0)>0 and (path.parent/'flight_overview.png').is_file())
+        try:
+            result = execute_episode(plan, row)
+        except Exception as exc:
+            if child is not None and child.poll() is None:
+                child.send_signal(signal.SIGINT)
+                child.wait()
+            child = None
+            result = {'detail': str(exc)}
+            row.update(status='runner_error', exit_code=1, valid_episode=False,
+                       failure_detail=str(exc))
         save()
         print('[END]',current,row['status'],'valid=',row['valid_episode'],flush=True)
         if not row['valid_episode']:
@@ -568,8 +701,20 @@ try:
         row['progress_600s'] = result.get('budget_checkpoint_600s',{}).get('progress') if row['valid_episode'] else None
         row['checkpoint_600_status'] = result.get('budget_checkpoint_600s',{}).get('status')
         save()
+        if opts.retry_invalid and not row['valid_episode']:
+            batch_state='waiting_for_cleanup';save()
+            wait_until_containers_stopped()
+            discard_attempt(plan, row)
+            attempts, retries = row['attempt_count'], row['retry_count']+1
+            row.clear();row.update(templates[plan['run_name']])
+            row.update(attempt_count=attempts, retry_count=retries, status='retry_wait')
+            batch_state='retry_wait';save()
+            delay = min(300, opts.retry_delay_seconds * 2**min(retries-1, 4))
+            print('[RETRY]',current,'attempts=',attempts,'delay_s=',delay,flush=True)
+            retry_wait(delay)
+            continue
         if not result.get('cleanup_ok'):
-            raise RuntimeError('Cleanup not confirmed; refusing overlapping experiments: '+str(path.parent))
+            raise RuntimeError('Cleanup not confirmed; refusing overlapping experiments: '+str(Path(row['result_file']).parent))
         if ((row['status'] == 'navigation_review_required' and not opts.continue_on_review) or
                 (row['status'] in ('all_goals_reached','budget_exhausted') and
                  result.get('navigation_execution',{}).get('confirmed') is not True)):
@@ -580,6 +725,7 @@ try:
             break
         if consecutive_invalid >= 3:
             raise RuntimeError('Three consecutive infrastructure/validation failures; retained failures and halted for diagnosis')
+        plan_index += 1
     else:
         batch_state='completed' if all(r['valid_episode'] for r in rows) else 'completed_with_failures'
 except KeyboardInterrupt:
