@@ -38,6 +38,7 @@ SEED = 17
 EPISODE_SECONDS = 1800
 EPISODE_WALL_TIMEOUT = 21600
 HEADLESS = True  # False: server 桌面显示 Isaac 和 RViz；True: 只保留 RViz
+MAX_ATTEMPTS = 3  # 每个组合总尝试次数（包含首次）；仍无效则跳过
 # ============================================================
 
 tasks = {
@@ -227,14 +228,17 @@ parser.add_argument('--resume-from', type=Path, help='严格检查来源；旧�
 parser.add_argument('--resume-in-place', action='store_true', help='在 --resume-from 同一目录续跑，保留有效结果')
 parser.add_argument('--consolidate-results', action='store_true', help='将复用的有效结果完整复制到本批次目录，保留原始来源')
 retry_options = parser.add_mutually_exclusive_group()
-retry_options.add_argument('--retry-invalid', dest='retry_invalid', action='store_true', help='异常记录清理后无限重试当前组合（默认），有效完成才进入下一组')
+retry_options.add_argument('--retry-invalid', dest='retry_invalid', action='store_true', help='异常记录清理后重试当前组合（默认），达到尝试上限则标记跳过')
 retry_options.add_argument('--no-retry-invalid', dest='retry_invalid', action='store_false', help='保留旧的异常停止/跳过行为')
 parser.set_defaults(retry_invalid=True)
+parser.add_argument('--max-attempts', type=int, default=MAX_ATTEMPTS, help='每个组合最多尝试次数，包含首次及同目录续跑前的尝试，默认 3')
 parser.add_argument('--retry-delay-seconds', type=float, default=30, help='重试退避初始秒数，逐步增加至最多 300 秒')
 parser.add_argument('--resume-runtime-fixes', action='store_true', help='显式保留旧版本有效记录；只允许已列明的设备分配/空候选/清理兼容修复，分开统计版本')
 parser.add_argument('--continue-on-review', action='store_true',
     help='导航待复核轮次保留为无效，清理成功后继续；不改变算法或有效成绩判定')
 opts = parser.parse_args()
+if opts.max_attempts < 1:
+    parser.error('--max-attempts 必须为正整数')
 if opts.all:
     if opts.tasks:
         parser.error('--all 不能与 --tasks 同时使用')
@@ -397,7 +401,9 @@ if opts.resume_from:
                     previous_attempts[current_plan['run_name']] = dict(
                         attempt_count=row.get('attempt_count', int(row.get('exit_code') is not None)),
                         retry_count=row.get('retry_count', 0) + int(opts.retry_invalid and
-                            not row.get('valid_episode') and row.get('exit_code') is not None))
+                            not row.get('valid_episode') and row.get('exit_code') is not None and
+                            row.get('status') != 'skipped_retry_limit'),
+                        failure_detail=row.get('failure_detail') if not row.get('valid_episode') else None)
         if not row.get('valid_episode'):
             continue
         old_name = row['run_name']
@@ -442,11 +448,12 @@ manifest = dict(created_at=datetime.datetime.now(datetime.timezone.utc).isoforma
     budget_provenance='Local configured simulation budget and wall watchdog, not author-published values; 600-second prefix also recorded when available',
     tasks_provenance='Paper appendix Table A.3, bio toilet annotation alias biotoilet',
     continue_on_review=opts.continue_on_review,
-    retry_policy=dict(enabled=opts.retry_invalid, max_attempts=None if opts.retry_invalid else 1,
+    retry_policy=dict(enabled=opts.retry_invalid, max_attempts=opts.max_attempts if opts.retry_invalid else 1,
+        on_limit='skip_invalid_and_continue',
         discard_invalid_episode_files=opts.retry_invalid, initial_delay_s=opts.retry_delay_seconds,
         maximum_delay_s=300, successful_partial_budget_results_are_not_retried=True),
     execution=('one isolated episode at a time; reset scene/map and use identical settings on every retry; '
-        'verify cleanup before deleting invalid attempt files; retry until valid, including valid partial/zero scores; '
+        'verify cleanup before deleting invalid attempt files; retry up to the attempt limit then skip; retain valid partial/zero scores; '
         'preserve attempt counts and original provenance' if opts.retry_invalid else
         'one isolated episode at a time; retain invalid episodes; continue only after verified cleanup; '
         'navigation-review continuation is explicit; halt on 3 consecutive infrastructure/validation failures'))
@@ -516,6 +523,7 @@ def save():
         group_rows.append(dict(task_type=kind,scene=scene,variant=variant,runtime_profile_id=profile,planned=len(group),
             attempted=len(attempted),valid=len(valid),invalid=len(attempted)-len(valid),
             pending=len(group)-len(attempted),
+            skipped=sum(r['status']=='skipped_retry_limit' for r in group),
             mean_progress_valid_only=sum(r['progress'] for r in valid)/len(valid) if valid else None,
             mean_progress_600s_valid_only=sum(prefix)/len(prefix) if prefix else None,
             missing_resources=manifest['scene_resources'][scene]['status'],
@@ -528,6 +536,7 @@ def save():
         updated_at=datetime.datetime.now(datetime.timezone.utc).isoformat(), pid=os.getpid(),
         completed=sum(r['valid_episode'] for r in rows), attempted=sum(r['exit_code'] is not None for r in rows),
         failed=sum(r['exit_code'] is not None and not r['valid_episode'] for r in rows), total=len(rows),
+        skipped=sum(r['status']=='skipped_retry_limit' for r in rows),
         attempts_total=sum(r['attempt_count'] for r in rows), retries_total=sum(r['retry_count'] for r in rows),
         current_run=current, state=batch_state, error=error, stop_marker=str(stop_marker)))
 child=None
@@ -578,6 +587,13 @@ def discard_attempt(plan, row):
     if directory.exists():
         shutil.rmtree(directory)
     (opts.output/(plan['run_name']+'.launcher.log')).unlink(missing_ok=True)
+
+def skip_exhausted(row):
+    detail = row.get('failure_detail') or 'Previous attempts did not pass episode validation'
+    row.update(status='skipped_retry_limit', valid_episode=False, exit_code=1,
+               failure_detail=detail)
+    print('[SKIP]', row['run_name'], 'attempts=', row['attempt_count'],
+          'limit=', opts.max_attempts, 'reason=', detail, flush=True)
 
 def execute_episode(plan, row):
     global child
@@ -658,6 +674,12 @@ try:
         if plan['run_name'] in carried:
             plan_index += 1
             continue
+        if opts.retry_invalid and row['attempt_count'] >= opts.max_attempts:
+            current=plan['run_name']
+            skip_exhausted(row)
+            save()
+            plan_index += 1
+            continue
         marker=root/'AirStack/scenes'/plan['scene']/'.raven-offline/READY'
         scene_usd=marker.parent.parent/(plan['scene']+'_Export.usd')
         expected=manifest['scene_resources'][plan['scene']].get('source_usd_sha256')
@@ -706,8 +728,14 @@ try:
             wait_until_containers_stopped()
             discard_attempt(plan, row)
             attempts, retries = row['attempt_count'], row['retry_count']+1
+            detail = row['failure_detail']
             row.clear();row.update(templates[plan['run_name']])
-            row.update(attempt_count=attempts, retry_count=retries, status='retry_wait')
+            row.update(attempt_count=attempts, retry_count=retries, status='retry_wait', failure_detail=detail)
+            if attempts >= opts.max_attempts:
+                skip_exhausted(row)
+                batch_state='running';save()
+                plan_index += 1
+                continue
             batch_state='retry_wait';save()
             delay = min(300, opts.retry_delay_seconds * 2**min(retries-1, 4))
             print('[RETRY]',current,'attempts=',attempts,'delay_s=',delay,flush=True)

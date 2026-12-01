@@ -187,6 +187,8 @@ Progress 按真实目标实例去重计数。评分条件是估计位置到真�
 
 ## 2026-12-01: retry invalid batch episodes in place
 
+- Later update requested by the user: retries are now bounded. `MAX_ATTEMPTS = 3` / `--max-attempts 3` counts the initial attempt and prior attempts on in-place resume. Exhausted combinations are marked `skipped_retry_limit`, excluded from valid scores, and the queue continues. Valid results are always kept even if they previously took more attempts. Only a summary reason and counters remain for skipped failures; no failed telemetry directory is retained. This supersedes the unlimited policy below.
+
 - `run_batch.py` now defaults to unlimited retries of the same scene/task/start/variant, using the identical command, seed and budgets. `--no-retry-invalid` restores the previous behavior. No navigation, model, sensor or scoring implementation changes are included.
 - After the episode process exits and all four experiment containers are confirmed stopped, discard only that invalid attempt's episode directory and launcher log. Retry after 30 seconds, doubling the delay up to 300 seconds. A stop marker or interrupt still stops the queue. Source/resource changes remain a hard stop; insufficient disk space or incomplete cleanup pauses the queue without touching valid results.
 - Existing validation decides validity. Valid `budget_exhausted` results remain valid even with zero/partial progress; low scores do not trigger retries. Failed trajectories are removed, while summary attempt/retry counters disclose retries. Persistent infrastructure failures can therefore keep one combination retrying indefinitely.
