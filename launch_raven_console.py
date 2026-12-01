@@ -983,7 +983,8 @@ class Console:
             self.spawn('DOCKER-' + name, ['docker', 'logs', '--follow', '--since', '1m', name])
         scene = '/isaac-sim/AirStack/simulation/isaac-sim/launch_scripts/' + self.args.env + '_Launch.py'
         offline_kit = ' --/app/extensions/registryEnabled=false' if self.env.get('RAVEN_OFFLINE') == '1' else ''
-        isaac_env = {'PLAY_SIM_ON_START': 'true', 'RAVEN_HEADLESS': '1' if self.args.low_vram else '0',
+        isaac_env = {'CUDA_VISIBLE_DEVICES': self.gpu_assignment['sim']['uuid'],
+                     'PLAY_SIM_ON_START': 'true', 'RAVEN_HEADLESS': '1' if self.args.low_vram else '0',
                      'RAVEN_SIM_MULTI_GPU': self.env.get('RAVEN_SIM_MULTI_GPU', '0'),
                      'RAVEN_SIM_GPU': str(self.gpu_assignment['sim']['index'])}
         self.spawn('ISAAC', self.exec_cmd('isaac-sim',
