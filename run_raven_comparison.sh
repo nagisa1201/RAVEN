@@ -230,10 +230,10 @@ def validate_result(row, plan, headless):
         classes = ('VoxelBehavior,RayBehavior,LvlmBehavior,FrontierBehavior'
                    if plan['method'] == 'raven' else 'FrontierBehavior')
         expected_line = f'method={plan["method"]} ablation=full behaviors={classes}'
-        found = False
+        found = row.get('observed_behavior') == expected_line
         for path in Path(row['result_file']).parent.glob('RAYFRONTS.log*'):
             with path.open(errors='replace') as stream:
-                found = found or any(expected_line in line for line in stream)
+                found = found or any(behavior_evidence(line) == expected_line for line in stream)
         if not found:
             reasons.append('method behavior not confirmed')
     row['valid_episode'] = not reasons
@@ -241,6 +241,11 @@ def validate_result(row, plan, headless):
     if row['valid_episode']:
         row['result_sha256'] = sha(row['result_file'])
     return result
+
+
+def behavior_evidence(line):
+    match = re.search(r'\[RAVEN behavior configuration\] (method=\S+ ablation=\S+ behaviors=[A-Za-z,]+)(?:\s|$)', line)
+    return match.group(1) if match else None
 
 
 class Stack:
@@ -413,11 +418,19 @@ class Batch:
             # Drain continuously even after log cap, so pipe backpressure cannot hang training.
             with pipe, (directory / 'launcher.log').open('wb') as stream:
                 remaining = 2 * 1024 * 1024
+                pending = ''
                 while True:
                     block = pipe.read1(8192)
                     if not block:
                         break
                     tail.append(block)
+                    lines = (pending + block.decode(errors='replace')).split('\n')
+                    pending = lines.pop()[-16384:]
+                    for line in lines:
+                        evidence = behavior_evidence(line)
+                        if evidence:
+                            # Keep startup evidence even when long-run logs rotate.
+                            row['observed_behavior'] = evidence
                     if remaining:
                         stream.write(block[:remaining])
                         stream.flush()
@@ -521,7 +534,7 @@ class Batch:
                         raise RuntimeError('上一轮容器没有退出，拒绝重叠启动')
                     self.discard_invalid(row)
                     row.update(attempt_count=row['attempt_count'] + 1, status='running',
-                               exit_code=None, valid_episode=False, failure_detail=None)
+                               exit_code=None, valid_episode=False, failure_detail=None, observed_behavior=None)
                     self.save()  # Persist attempts BEFORE spawning, even if the host crashes.
                     try:
                         self.attempt(plan, row)
