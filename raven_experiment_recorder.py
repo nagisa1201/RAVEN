@@ -1162,7 +1162,7 @@ def comparison_protocol(args):
         waypoint_radius_m=args.waypoint_radius, episode_wall_timeout_s=args.episode_wall_timeout,
         data_timeout_s=args.data_timeout, auto_timeout_s=args.auto_timeout,
         min_free_vram_mib=args.min_free_vram, macvo=not args.disable_macvo,
-        low_vram=args.low_vram, random_walk=False,
+        low_vram=args.low_vram, random_walk=args.keep_random_walk,
         annotation_sha256=annotation_hash, target_count=len(goals),
         budget_clock='simulation /clock', required_observation='image',
         start_condition='armed OFFBOARD, takeoff complete, Follow Global Plan, fresh RGB/odometry/path',
@@ -1202,10 +1202,12 @@ def save_comparison_summary(output, rows):
     temporary = output / 'summary.json.tmp'
     temporary.write_text(json.dumps(rows, ensure_ascii=False, indent=2) + '\n')
     temporary.replace(output / 'summary.json')
-    with (output / 'summary.csv').open('w', newline='') as f:
-        writer = csv.DictWriter(f, fieldnames=list(rows[0]))
+    csv_temporary = output / 'summary.csv.tmp'
+    with csv_temporary.open('w', newline='') as f:
+        writer = csv.DictWriter(f, fieldnames=list(dict.fromkeys(k for row in rows for k in row)))
         writer.writeheader()
         writer.writerows(rows)
+    csv_temporary.replace(output / 'summary.csv')
 
 
 def collect_comparison_result(row, protocol):

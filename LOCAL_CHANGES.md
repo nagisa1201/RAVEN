@@ -64,7 +64,7 @@ bash run_raven_experiment.sh --task-type II --task 'orange towercrane, forklift'
 bash run_raven_experiment.sh --task-type III --task 'cabling winches' --next-task biotoilet --dry-run
 ```
 
-实际消融使用 `bash run_raven_experiment.sh --ablation full|voxel|ray|voxel-ray`（选其中一个值）。四组分别启用体素＋射线＋LVLM、体素、射线、体素＋射线；每组均保留前沿探索作为后备。只有 full 启动 LVLM 进程，四组共用建图和图像编码器。该参数自动设置实验类型、配置标签并记录实际行为列表；单独填写 `VARIANT` 仍只是标签。对比入口仍是独立的 `run_raven_comparison.sh`，每次只运行所选方法。默认任务、预算及评分参数未变。
+实际消融使用 `bash run_raven_experiment.sh --ablation full|voxel|ray|voxel-ray`（选其中一个值）。四组分别启用体素＋射线＋LVLM、体素、射线、体素＋射线；每组均保留前沿探索作为后备。只有 full 启动 LVLM 进程，四组共用建图和图像编码器。该参数自动设置实验类型、配置标签并记录实际行为列表；单独填写 `VARIANT` 仍只是标签。算法对比使用独立的 `run_raven_comparison.sh`，可选单个方法或四方法队列；见下文。单轮入口的默认任务、预算及评分参数未变。
 
 2026-11-29 的完整 Type I 消融计划为 192 轮，Type II 为 144 轮。正式批次入口统一为仓库根目录 `run_batch.py`，不再依赖缓存目录中的源码。顶部 SELECT_* 配置与命令行参数选择场景、任务、起点和消融；默认保留用户选择的 RetroNeighborhood / house / P1–P3 / 四种消融（12 轮）。三个起点和几何检查、场景版本的来源哈希保存在同一文件中，原始碰撞候选扫描和性能诊断脚本不属于运行依赖。起点不是作者公开坐标；每轮重置地图和仿真。结果仍写在仓库外的 ~/raven-experiments，原始数据不上传。旧缓存版批次不保证能通过新版严格续跑检查；不要把旧配置结果改称新版结果。运行状态以每轮结果为准，计划轮数不等于已完成轮数。
 
@@ -194,3 +194,33 @@ Progress 按真实目标实例去重计数。评分条件是估计位置到真�
 - Existing validation decides validity. Valid `budget_exhausted` results remain valid even with zero/partial progress; low scores do not trigger retries. Failed trajectories are removed, while summary attempt/retry counters disclose retries. Persistent infrastructure failures can therefore keep one combination retrying indefinitely.
 - `--resume-from DIR --output DIR --resume-in-place --consolidate-results` resumes the same batch, keeps valid episodes, and copies carried valid episode files into that batch without deleting their original copies. Original runtime profiles, source paths and manifest remain identifiable; different runtime profiles still have separate group statistics. Successful retries use their planned episode directories beside the other valid results.
 - Updating a running batch's frozen source does not interrupt its current child. It finishes and records that episode, then refuses to launch the next with changed source. A separately arranged handoff can start the updated runner only after the previous runner exits and releases its lock.
+
+## 2026-12-03: 独立的论文算法对比队列
+
+新增文件只有 `run_raven_comparison.sh`。配置在文件顶部，也能用命令行覆盖；`run_batch.py` 的消融执行逻辑没有修改。对比入口只用 AST 读取其中的任务和几何检查起点，不会导入或执行它。
+
+```bash
+# 只读查看计划：默认 4 场景 × 10 任务 × 3 起点 × 4 方法 = 480 轮
+bash run_raven_comparison.sh --preview
+
+# ConstructionSite / blue tarp 的四方法、三个起点，共 12 轮
+bash run_raven_comparison.sh --scenes ConstructionSite --task-types I --tasks 'blue tarp'
+
+# 完整队列；默认脱离 SSH 会话后台运行，并打印日志和状态文件路径
+bash run_raven_comparison.sh
+
+# 只选一个方法/起点；选项可以组合
+bash run_raven_comparison.sh --scenes FireAcademy --task-types II --methods vlfm3d --starts P1
+
+# 在同一记录目录续跑，使用该批次冻结的配置；有效结果及尝试计数保留
+bash run_raven_comparison.sh --resume /absolute/path/to/comparison-batch
+```
+
+- 四方法为 `raven`（Full）、`frontier3d`、`fpv-lvlm`、`vlfm3d`。RAVEN 使用全部行为和 LVLM；Frontier 仅使用几何前沿决策但共用建图编码器；FPV 运行作者 `baseline.py`；VLFM 使用作者仓库的 3D 适配。所有方法保持 MACVO、随机规划器和原局部规划器，不替换相似度、路径选择、模型提示词或传感器。只修复 VLFM shell 参数透传和 FPV 在任务尚未到达时的启动时序。
+- I/II 任务复用现有论文任务表；III 按论文附录 A5 的两阶段任务，找到第一类至少一个实例才公开第二类，复用既有评估实现。仍只运行已下载的四场景。三起点是本地几何验证坐标，Isaac 6.0、1800 仿真秒、评分半径 6m、体素航点半径 5m 是本地实验条件；5m 不等于作者原版 3m。无 oracle 最优路径，PPL 留空，不宣称论文逐项完全复现。
+- 默认每组合最多 3 次（含第一次），30/60 秒退避后重试，耗尽标为 `skipped_retry_limit` 并继续。成功的重试直接放回该组合固定目录。无效轨迹/原始日志在确认容器退出后删除，`summary.json` 留原因、日志尾部和尝试数。低分、零分、短航程、正常预算耗尽不触发重试。现有导航健康检查失败标为无效待复核，不能解释成算法搜索失败。
+- 外部监督涵盖整个启动、仿真时钟停滞和退出清理；默认启动最多 1800 现实秒、导航阶段最多 21600 秒，仿真钟连续 180 秒不推进触发结束。先请求正常退出，再有界升级退出信号，只清理本仓库的容器 ID。Docker 无法确认退出、源码变化、磁盘不足会留下明确 `blocked` 状态，不重启宿主、Docker 或其他用户任务；不能保证整机/驱动死锁时自动恢复。
+- 默认结果在 `~/nagisa/raven-experiments/comparison/comparison-时间/`。批次保留 `manifest.json`、`summary.json/csv`、`summary_by_method.json`、`batch_status.json` 和后台 `batch.log`；每有效轮仍由原记录器写实际目标坐标、轨迹、航点、状态时间线、结果和图。有效均值必须同时报告有效数量/计划数量；科研比较优先使用四方法均有效且同版本的配对组，不能隐藏耗尽重试的组合。
+- `--foreground` 在终端运行；`--wait-idle` 等现有实验释放锁，不停止它；`touch <批次>/STOP_AFTER_CURRENT` 在本轮结束后停队列，`STOP_NOW` 请求立即退出。继续前移除自己创建的 STOP 文件，再 `--resume`。重复启动同一批次被目录锁拒绝。
+- `run_raven_experiment.sh --explicit-config` 只使用批处理完整参数，避免单轮配置块中的消融开关或 `--restart` 污染对比。普通单轮调用行为保持不变。记录器的 `random_walk` 元数据修正为实际配置，汇总 CSV 改为原子写入且兼容迟到字段。
+- 发布未修改本机原有 AirStack/RayFronts 其他未提交或未发布改动；子模块指针只包含上述两处启动修复。自动化测试和临时容器不放入实验结果或 Git 仓库。服务器上的旧消融队列未被本次发布中断或更新。

@@ -219,6 +219,10 @@ args+=("${POSE_ARGS[@]}")
 # 对比入口只读取这一份配置与公共函数；不启动任何服务。
 if [[ ${1:-} == --source-config && ${BASH_SOURCE[0]} != "$0" ]]; then return 0; fi
 if [[ ${1:-} == --check ]]; then check_environment; exit; fi
+# A batch supplies its complete configuration. Do not inherit single-run toggles
+# (notably --restart, --ablation or --disable-macvo) from the editable block.
+forward_args=("$@")
+if [[ ${1:-} == --explicit-config ]]; then args=(); shift; fi
 # --dry-run/--help 保持纯预览，不能启动 X server、容器或下载。
 preview=false
 for argument in "$@"; do
@@ -226,7 +230,7 @@ for argument in "$@"; do
 done
 if [[ $preview == false ]]; then
     check_environment
-    ensure_display "$0" "$@"
+    ensure_display "$0" "${forward_args[@]}"
 fi
 args+=("$@")
 
