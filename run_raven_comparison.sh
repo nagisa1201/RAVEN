@@ -75,6 +75,12 @@ CONFIG_KEYS = ('scenes', 'task_types', 'tasks', 'starts', 'methods', 'seed', 'ep
                'max_attempts', 'headless', 'limit_runs', 'min_free_gib')
 FINAL = ('all_goals_reached', 'budget_exhausted')
 CLEANUP_TIMEOUT = 180
+RUNTIME_FIX_FILES = {'launch_raven_console.py', 'raven_experiment_recorder.py',
+                     'run_raven_comparison.sh', 'LOCAL_CHANGES.md'}
+
+
+class InfrastructureUnavailable(RuntimeError):
+    """Retry infrastructure checks while retaining the exclusive experiment lock."""
 
 
 def log(message):
@@ -251,6 +257,74 @@ def behavior_evidence(line):
     return match.group(1) if match else None
 
 
+def runtime_profile(manifest):
+    content = json.dumps(manifest['source_sha256'], sort_keys=True).encode()
+    return 'runtime-' + hashlib.sha256(content).hexdigest()[:12]
+
+
+def carry_valid_results(source, output, manifest, rows):
+    """Copy verified successes only; keep their original runtime profile and files."""
+    import fcntl
+    source = source.expanduser().resolve()
+    with (source / 'batch.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        old = read_json(source / 'manifest.json', {})
+        old_rows = read_json(source / 'summary.json', [])
+        if old.get('experiment_type') != 'comparison':
+            raise ValueError('复用来源不是算法对比批次')
+        if read_json(source / 'batch_status.json', {}).get('state') in (
+                'running', 'starting', 'waiting_for_existing_experiment'):
+            raise ValueError('来源批次尚未结束，拒绝复制正在写入的结果')
+        for key in ('configuration', 'scene_resources', 'images'):
+            if old[key] != manifest[key]:
+                raise ValueError('复用来源配置不一致：' + key)
+        differences = {p for p in set(old['source_sha256']) | set(manifest['source_sha256'])
+                       if old['source_sha256'].get(p) != manifest['source_sha256'].get(p)}
+        if differences - RUNTIME_FIX_FILES:
+            raise ValueError('算法/场景源文件有变化，拒绝混用：' + ', '.join(sorted(differences - RUNTIME_FIX_FILES)))
+        old_plans = {p['run_name']: p for p in old['plans']}
+        previous = {r['run_name']: r for r in old_rows}
+        if set(previous) != {p['run_name'] for p in manifest['plans']}:
+            raise ValueError('复用来源的计划列表不一致')
+        carried = []
+        for plan, row in zip(manifest['plans'], rows):
+            old_plan, old_row = old_plans[plan['run_name']], previous[plan['run_name']]
+            for key in ('protocol', 'method', 'pose', 'pose_revision', 'planner_commands'):
+                if old_plan[key] != plan[key]:
+                    raise ValueError('复用来源的单轮协议不一致：' + plan['run_name'] + '/' + key)
+            if not old_row.get('valid_episode'):
+                continue
+            original = source / plan['run_name'] / 'result.json'
+            if original.parent.is_symlink() or original.resolve().parent.parent != source:
+                raise ValueError('非法来源结果路径')
+            if sha(original) != old_row.get('result_sha256'):
+                raise ValueError('来源有效结果已被修改：' + plan['run_name'])
+            checked = dict(old_row, result_file=str(original))
+            validate_result(checked, plan, manifest['configuration']['headless'])
+            if not checked['valid_episode']:
+                raise ValueError('来源有效结果复核不通过：' + plan['run_name'])
+            destination = output / plan['run_name']
+            shutil.copytree(original.parent, destination)
+            if sha(destination / 'result.json') != old_row['result_sha256']:
+                raise ValueError('有效结果复制校验失败：' + plan['run_name'])
+            row.update(checked, result_file=str(destination / 'result.json'),
+                       source_batch=str(source), source_result_sha256=old_row['result_sha256'],
+                       runtime_profile_id=old_row.get('runtime_profile_id', runtime_profile(old)))
+            # Failed attempts remain in the immutable source archive, not merged
+            # into this batch's new attempt numbers.
+            for failure in row.get('failures', []):
+                evidence = failure.get('evidence', {})
+                if evidence.get('archive', '').startswith('diagnostics.zip:'):
+                    evidence['archive'] = str(source / 'diagnostics.zip') + evidence['archive'][len('diagnostics.zip'):]
+            carried.append(plan['run_name'])
+        manifest['continuation'] = dict(source_batch=str(source),
+            source_manifest_sha256=sha(source / 'manifest.json'),
+            changed_runtime_files=sorted(differences), carried_valid_runs=carried,
+            invalid_runs='fresh bounded attempts after runtime fixes; old diagnostics retained in source batch',
+            note='Copied results retain original files and runtime profiles; no relabeling as newly run results.')
+        log(f'保留 {len(carried)} 轮已验证有效结果；其他组合在本批次重新尝试')
+
+
 class Stack:
     """Only stop this repository's named containers after owning console.lock."""
     def __init__(self):
@@ -263,7 +337,7 @@ class Stack:
     def inspect(self):
         result = command(['docker', 'inspect', *self.names], timeout=15, check=False)
         if result.returncode and any('No such' not in line for line in result.stderr.splitlines() if line.strip()):
-            raise RuntimeError(result.stderr[-2000:])
+            raise InfrastructureUnavailable(result.stderr[-2000:])
         infos = json.loads(result.stdout or '[]')
         for info in infos:
             sources = [Path(m['Source']).resolve() for m in info.get('Mounts', []) if m.get('Type') == 'bind']
@@ -299,7 +373,7 @@ class Stack:
             if self.idle():
                 return
             time.sleep(2)
-        raise RuntimeError('Docker 在清理期限内仍未确认退出；已停止队列，避免叠加新容器')
+        raise InfrastructureUnavailable('Docker 尚未确认清理完成；等待后复核，不叠加新容器')
 
 
 def process_tree(pid):
@@ -378,6 +452,7 @@ class Batch:
                     skipped=sum(r['status'] == 'skipped_retry_limit' for r in selected),
                     all_found=sum(r['reached_count'] == r['target_count'] for r in valid),
                     mean_progress_valid_only=sum(r['progress'] for r in valid)/len(valid) if valid else None,
+                    runtime_profiles=dict(collections.Counter(r.get('runtime_profile_id', 'legacy') for r in valid)),
                     note='Compare matched complete groups; skipped/invalid runs are not zero-score algorithm results.'))
         records.atomic_json(self.output / 'summary_by_method.json', grouped)
 
@@ -388,13 +463,31 @@ class Batch:
                 raise KeyboardInterrupt
             time.sleep(min(1, max(0, until - time.monotonic())))
 
+    def infrastructure(self, operation, label):
+        delay = 10
+        while True:
+            try:
+                result = operation()
+                self.state, self.error = 'running', None
+                return result
+            except (InfrastructureUnavailable, subprocess.SubprocessError, OSError) as exc:
+                self.state, self.error = 'waiting_for_' + label, str(exc)
+                self.save()
+                log(f'{label} 暂未确认：{exc}；{delay}s 后复核，保留运行锁，不启动重叠实验')
+                self.wait(delay)
+                delay = min(300, delay * 2)
+
     def verify_sources(self):
-        changed = [p for p, digest in self.manifest['source_sha256'].items()
-                   if (sha(ROOT / p) if (ROOT / p).is_file() else None) != digest]
-        if changed:
-            raise RuntimeError('代码/配置在批次中发生变化，停止混用版本：' + ', '.join(changed[:8]))
-        if 'images' in self.manifest and image_snapshot(self.manifest['plans']) != self.manifest['images']:
+        def check_files():
+            changed = [p for p, digest in self.manifest['source_sha256'].items()
+                       if (sha(ROOT / p) if (ROOT / p).is_file() else None) != digest]
+            if changed:
+                raise RuntimeError('代码/配置在批次中发生变化，停止混用版本：' + ', '.join(changed[:8]))
+        check_files()
+        if 'images' in self.manifest and self.infrastructure(
+                lambda: image_snapshot(self.manifest['plans']), 'docker') != self.manifest['images']:
             raise RuntimeError('镜像版本发生变化；请新开批次，避免混组')
+        check_files()  # Docker recovery may have taken minutes; recheck before launch.
 
     def discard_invalid(self, row):
         directory = self.output / row['run_name']
@@ -533,7 +626,7 @@ class Batch:
             finally:
                 reader.join(timeout=5)
                 self.child = None
-                self.stack.cleanup()
+                self.infrastructure(self.stack.cleanup, 'cleanup')
         # A terminal result can survive a console crash during shutdown. Recover only
         # our stack, and record external recovery without rerunning a finished score.
         result = read_json(row['result_file'], {})
@@ -560,7 +653,7 @@ class Batch:
                 self.state = 'waiting_for_existing_experiment'
                 self.save()
                 self.wait(30)
-        if not self.stack.idle():
+        if not self.infrastructure(self.stack.idle, 'docker'):
             raise RuntimeError('发现未被运行锁管理的活动容器；拒绝停止它们')
         self.state = 'running'
         try:
@@ -585,8 +678,9 @@ class Batch:
                     self.verify_sources()
                     if shutil.disk_usage(self.output).free < self.opts.min_free_gib * 1024**3:
                         raise RuntimeError('结果盘空间低于保护阈值；未删除有效结果，请腾出空间后 --resume')
-                    if not self.stack.idle():
+                    if not self.infrastructure(self.stack.idle, 'docker'):
                         raise RuntimeError('上一轮容器没有退出，拒绝重叠启动')
+                    self.verify_sources()
                     self.discard_invalid(row)
                     row.update(attempt_count=row['attempt_count'] + 1, status='running',
                                exit_code=None, valid_episode=False, failure_detail=None, observed_behavior=None)
@@ -595,7 +689,7 @@ class Batch:
                         self.attempt(plan, row)
                     except (OSError, ValueError, subprocess.SubprocessError) as exc:
                         row.update(status='supervisor_error', failure_detail=str(exc), exit_code=-1)
-                        self.stack.cleanup()
+                        self.infrastructure(self.stack.cleanup, 'cleanup')
                     if row['valid_episode']:
                         self.save()
                         log('有效记录已保存：' + row['run_name'])
@@ -643,6 +737,8 @@ def parse(argv):
     parser.add_argument('--output-root', type=Path, default=Path.home()/'nagisa/raven-experiments/comparison')
     parser.add_argument('--output', type=Path, help='新批次的完整目录；不可覆盖已有批次')
     parser.add_argument('--resume', type=Path, help='沿用该批次的配置和计数；有效结果不重跑')
+    parser.add_argument('--carry-valid-from', type=Path,
+        help='运行维护修复后新开同配置批次：校验并复制有效结果，保留来源版本；其他组合重新尝试')
     parser.add_argument('--wait-idle', action='store_true', help='等待已有运行锁释放，不中断旧实验')
     parser.add_argument('--preview', action='store_true')
     parser.add_argument('--list-tasks', action='store_true')
@@ -650,6 +746,8 @@ def parse(argv):
     opts = parser.parse_args(argv)
     if opts.resume and opts.output:
         parser.error('--resume 与 --output 不能同时使用')
+    if opts.resume and opts.carry_valid_from:
+        parser.error('--resume 与 --carry-valid-from 不能同时使用')
     if not 0 <= opts.seed < 2**32 or opts.max_attempts < 1 or (opts.limit_runs is not None and opts.limit_runs < 1):
         parser.error('种子、次数或轮次数无效')
     for key in ('episode_seconds', 'wall_timeout', 'startup_timeout', 'stall_timeout', 'goal_radius', 'waypoint_radius', 'min_free_gib'):
@@ -712,12 +810,15 @@ def main(argv):
             raise RuntimeError('断点汇总不完整；拒绝覆盖')
     else:
         output.mkdir(parents=True, exist_ok=False)
-        records.atomic_json(output/'manifest.json', manifest)
         rows = [dict(run_name=p['run_name'], scene=p['scene'], task=p['task'], task_type=p['task_type'],
             start_id=p['start_id'], method=p['method'], target_count=p['target_count'],
+            runtime_profile_id=runtime_profile(manifest),
             status='not_run', valid_episode=False, attempt_count=0, failures=[], failure_detail=None,
             exit_code=None, reached_count=None, progress=None, elapsed_sim_s=None, path_length_m=None,
             result_file=str(output/p['run_name']/'result.json')) for p in plans]
+        if opts.carry_valid_from:
+            carry_valid_results(opts.carry_valid_from, output, manifest, rows)
+        records.atomic_json(output/'manifest.json', manifest)
     batch = Batch(opts, output, manifest, rows)
     if opts.background and not opts.worker:
         import fcntl

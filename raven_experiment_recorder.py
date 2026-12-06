@@ -31,6 +31,7 @@ ABLATIONS = {
 }
 
 NAVIGATION_SENSOR_KEYS = ('left_camera_info', 'right_camera_info', 'stereo_disparity', 'local_planner')
+FLIGHT_LINK_GRACE_SECONDS = 5.0  # Host supervision only; never sends flight commands.
 
 # Shared by the startup gate and passive telemetry; never publishes sensor data.
 NAVIGATION_SENSOR_HELPER = r'''
@@ -307,6 +308,7 @@ class Episode:
         self.stationary_since = None
         self.last_local_sequence = None
         self.last_local_sim = None
+        self.link_lost_since = None
         self.result = {'schema_version': 1, 'status': 'waiting_for_navigation',
             'method': args.method, 'method_label': METHODS[args.method], 'seed': args.seed,
             'task_type': task_kind(args), 'experiment_type': experiment_kind(args),
@@ -324,6 +326,10 @@ class Episode:
             'episode_wall_timeout_s': args.episode_wall_timeout,
             'required_sensor_streams': list(NAVIGATION_SENSOR_KEYS),
             'local_planner_health_semantics': 'debug heartbeat only; execution is verified separately',
+            'flight_link_supervision': dict(disconnect_grace_wall_s=FLIGHT_LINK_GRACE_SECONDS,
+                confirmed_disarm_or_mode_change='immediate failure when connected',
+                scoring_during_unconfirmed_link='no goal arrivals; simulation budget continues',
+                interruptions=[]),
             'navigation_execution': dict(local_segments_after_start=0,
                 max_displacement_from_start_m=0., confirmed=False,
                 review_guard_sim_s=60., stationary_radius_m=0.5,
@@ -382,6 +388,37 @@ class Episode:
         self.emit('RESULT', f'{reason} | Progress={len(self.hits)}/{len(self.goals)} '
                   f'({100*len(self.hits)/len(self.goals):.2f}%) | {detail} | {self.run_dir / "result.json"}')
 
+    def flight_link_ready(self, state, age, now):
+        # MAVROS reports armed=False and mode='' when HEARTBEAT times out. These
+        # fields do not establish an actual PX4 disarm while connected=False.
+        if not 0 <= age <= 5:
+            return False
+        if not state.get('connected'):
+            if self.link_lost_since is None:
+                self.link_lost_since = now
+                gap = dict(start_sim_s=self.last_sim, recovered=False)
+                self.result['flight_link_supervision']['interruptions'].append(gap)
+                self.event_sink('flight_link_interrupted', sim_time_s=self.last_sim,
+                                grace_wall_s=FLIGHT_LINK_GRACE_SECONDS)
+                self.emit('EPISODE', '飞控连接暂未确认；暂停目标判定，等待最多 5 秒恢复，不发送控制指令。')
+            if now-self.link_lost_since >= FLIGHT_LINK_GRACE_SECONDS:
+                self.finish('flight_state_changed', '飞控失联持续超过 5 秒确认窗口')
+            return False
+        if not state.get('armed') or state.get('mode') != 'OFFBOARD':
+            self.finish('flight_state_changed', '连接正常时确认解除锁定或退出 OFFBOARD')
+            return False
+        if self.link_lost_since is not None:
+            elapsed = now-self.link_lost_since
+            if elapsed >= FLIGHT_LINK_GRACE_SECONDS:
+                self.finish('flight_state_changed', '飞控恢复超过 5 秒确认窗口')
+                return False
+            self.result['flight_link_supervision']['interruptions'][-1].update(
+                recovered=True, duration_wall_s=elapsed, end_sim_s=self.last_sim)
+            self.event_sink('flight_link_recovered', sim_time_s=self.last_sim, duration_wall_s=elapsed)
+            self.emit('EPISODE', f'飞控连接在 {elapsed:.2f}s 内恢复，已确认 armed + OFFBOARD；继续原预算。')
+            self.link_lost_since = None
+        return True
+
     def event(self, event):
         if self.done:
             return
@@ -401,6 +438,10 @@ class Episode:
                 self.last_lvlm = token
                 self.result['lvlm_responses'] += 1
                 self.emit('LVLM-RESULT', response['text'])
+        flight_ready = self.started is None or self.flight_link_ready(
+            values.get('state', {}), ages.get('state', math.inf), now)
+        if self.done:
+            return
         if not fresh('clock') or not fresh('odom'):
             return
         sim = values['clock']
@@ -464,11 +505,8 @@ class Episode:
             self.finish('navigation_review_required',
                 '持续 60 仿真秒停留在 0.5m 范围内、无实际局部轨迹、规划器报告卡住且无可行候选；原因待复核，不计算法失败')
             return
-        if elapsed > self.args.episode_seconds:
+        if elapsed > self.args.episode_seconds and flight_ready:
             self.finish('budget_exhausted', '仿真时间预算耗尽，保留部分完成比例')
-            return
-        if fresh('state') and (not state.get('connected') or not state.get('armed') or state.get('mode') != 'OFFBOARD'):
-            self.finish('flight_state_changed', '飞行连接/解锁/OFFBOARD 状态变化')
             return
         for key in ('pause_commanded', 'land_commanded', 'disarm_commanded', 'rewind_commanded'):
             if fresh(key) and values[key]:
@@ -500,7 +538,7 @@ class Episode:
                 self.path_at_600 = self.distance
             self.trajectory.write(json.dumps({'sim_elapsed_s': elapsed, 'wall_elapsed_s': now-self.started,
                 'odom_stamp': stamp, 'position_map': point, 'path_length_m': self.distance})+'\n')
-            for goal in self.goals:
+            for goal in self.goals if flight_ready else ():
                 if goal['id'] in self.hits:
                     continue
                 if len(self.tasks) == 2 and self.stage == 0 and goal['class'].strip().lower() not in task_classes(self.tasks[0]):
@@ -531,13 +569,16 @@ class Episode:
             if len(self.hits) == len(self.goals):
                 self.finish('all_goals_reached', '全部真实目标实例满足配置的距离条件')
                 return
-        if elapsed >= self.args.episode_seconds:
+        if elapsed >= self.args.episode_seconds and flight_ready:
             self.finish('budget_exhausted')
 
     def tick(self):
         if self.done:
             return
         now = self.now()
+        if self.link_lost_since is not None and now-self.link_lost_since >= FLIGHT_LINK_GRACE_SECONDS:
+            self.finish('flight_state_changed', '飞控失联持续超过 5 秒确认窗口')
+            return
         if self.switch_requested_at is not None and self.stage == 0 and now-self.switch_requested_at > 15:
             self.finish('task_switch_timeout', '第二阶段任务未在 /input_prompt 上确认')
             return

@@ -812,8 +812,8 @@ class Console:
             raise RuntimeError(f'{shlex.join(cmd[:3])}: {result.stderr.strip() or result.stdout.strip()}')
         return result
 
-    def inspect(self, name):
-        result = self.run(['docker', 'inspect', name], check=False)
+    def inspect(self, name, timeout=30):
+        result = self.run(['docker', 'inspect', name], timeout=timeout, check=False)
         return json.loads(result.stdout)[0] if result.returncode == 0 else None
 
     def exec_cmd(self, container, command, extra=None, workdir=None):
@@ -1038,7 +1038,8 @@ class Console:
         if info:
             # Reuse old containers to preserve their model cache; explicit exec env
             # above avoids stale scene/pose from the old container's configuration.
-            self.run(['docker', 'start', name])
+            self.start_container_verified(name, ['docker', 'start', info['Id']],
+                                          host_dir, container_dir, info['Id'])
             return
         cache = Path.home() / '.cache/raven'
         cmd = ['docker', 'run', '-d', '--name', name, '--gpus', 'all', '--network', 'host',
@@ -1051,7 +1052,57 @@ class Console:
         for host, target in caches:
             host.mkdir(parents=True, exist_ok=True)
             cmd += ['-v', f'{host}:{target}']
-        self.run(cmd + ['--entrypoint', '/bin/bash', image, '-c', 'exec sleep infinity'], timeout=60)
+        self.start_container_verified(name,
+            cmd + ['--entrypoint', '/bin/bash', image, '-c', 'exec sleep infinity'],
+            host_dir, container_dir)
+
+    def start_container_verified(self, name, cmd, host_dir, container_dir, container_id=None):
+        """A CLI timeout does not tell us whether the Docker daemon started it."""
+        started = time.monotonic()
+        deadline = started + 180
+        audit = dict(container=name, deadline_wall_s=180, command_timeout_s=120,
+                     cli_timed_out=False, ready=False)
+        self.recorder.metadata.setdefault('container_start_checks', []).append(audit)
+        self.recorder.save()
+        try:
+            self.run(cmd, timeout=120)
+        except subprocess.TimeoutExpired:
+            audit['cli_timed_out'] = True
+            self.emit('SETUP', name + ' 启动命令等待超时；核对 Docker 实际状态，不重复发起启动。')
+        last_error = 'container not running'
+        while time.monotonic() < deadline:
+            remaining = deadline - time.monotonic()
+            try:
+                current = self.inspect(name, timeout=min(10, max(.1, remaining)))
+                if current:
+                    if container_id is not None and current['Id'] != container_id:
+                        raise RuntimeError(name + ' 在启动期间被替换，拒绝接管')
+                    if not any(m.get('Destination') == container_dir and
+                               Path(m.get('Source', '')).resolve() == Path(host_dir).resolve()
+                               for m in current.get('Mounts', [])):
+                        raise RuntimeError(name + ' 挂载目录不符，拒绝接管')
+                    container_id = current['Id']
+                    state = current['State']
+                    last_error = state.get('Error') or state.get('Status', 'unknown')
+                    if state.get('Running') and not state.get('Restarting') and state.get('Pid'):
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        probe = self.run(['docker', 'exec', container_id, '/bin/true'],
+                                         timeout=min(10, remaining), check=False)
+                        if probe.returncode == 0:
+                            audit.update(ready=True, container_id=container_id,
+                                         elapsed_wall_s=time.monotonic()-started)
+                            self.recorder.save()
+                            self.emit('SETUP', f'{name} 已确认运行且可执行命令；耗时 {audit["elapsed_wall_s"]:.1f}s')
+                            return
+                        last_error = probe.stderr.strip() or 'docker exec readiness probe failed'
+            except subprocess.TimeoutExpired as exc:
+                last_error = str(exc)
+            self.pump(min(.5, max(0, deadline-time.monotonic())))
+        audit.update(elapsed_wall_s=time.monotonic()-started, error=last_error)
+        self.recorder.save()
+        raise RuntimeError(f'{name} 在 180 秒内未确认就绪：{last_error}')
 
     def monitor(self):
         while True:
