@@ -505,8 +505,11 @@ class Episode:
             self.finish('navigation_review_required',
                 '持续 60 仿真秒停留在 0.5m 范围内、无实际局部轨迹、规划器报告卡住且无可行候选；原因待复核，不计算法失败')
             return
-        if elapsed > self.args.episode_seconds and flight_ready:
-            self.finish('budget_exhausted', '仿真时间预算耗尽，保留部分完成比例')
+        if elapsed > self.args.episode_seconds:
+            # Link confirmation must not grant extra scoring/distance samples
+            # beyond the unchanged simulation budget.
+            if flight_ready:
+                self.finish('budget_exhausted', '仿真时间预算耗尽，保留部分完成比例')
             return
         for key in ('pause_commanded', 'land_commanded', 'disarm_commanded', 'rewind_commanded'):
             if fresh(key) and values[key]:
