@@ -10,7 +10,7 @@ set -Eeuo pipefail
 SCENES=(ConstructionSite FireAcademy RetroNeighborhood AbandonedFactory)
 TASK_TYPES=(I II III)                 # I 单类别多实例；II 多类别；III 先找到第一类再公开第二类
 TASKS=()                             # 空=所选场景的论文任务；如 ('blue tarp')，III 如 ('blue tarp -> orange towercrane')
-STARTS=(P1 P2 P3)                     # 本地几何检查过的三个起点，非作者未公开的原始坐标
+STARTS=(P1 P2 P3)                     # 本地起点及修订/验收状态见 run_batch.py；非作者原始坐标
 METHODS=(raven frontier3d fpv-lvlm vlfm3d)
 SEED=17
 EPISODE_SECONDS=1800                  # 四组相同的仿真预算；本地协议，非声称论文原值
@@ -53,6 +53,7 @@ import subprocess
 import sys
 import threading
 import time
+import zipfile
 
 ROOT = Path(os.environ['RAVEN_COMPARISON_ROOT']).resolve()
 ENTRY = ROOT / 'run_raven_comparison.sh'
@@ -147,7 +148,9 @@ def build_plans(opts, output):
                         args = launch.arguments(argv)
                         protocol, goals, annotation, digest = records.comparison_protocol(args)
                         plans.append(dict(run_name=name, scene=scene, task=query, task_type=kind,
-                            start_id=start['start_id'], method=method, target_count=len(goals),
+                            start_id=start['start_id'], pose=start['pose'],
+                            pose_revision=start.get('pose_revision', 'initial-collision-survey'),
+                            method=method, target_count=len(goals),
                             protocol=protocol, argv=argv, planner_commands=launch.method_commands(args)))
     if opts.tasks and set(opts.tasks) - matched:
         raise ValueError('所选场景/任务类型中没有这些任务：' + str(sorted(set(opts.tasks) - matched)))
@@ -402,6 +405,58 @@ class Batch:
         if directory.exists():
             shutil.rmtree(directory)
 
+    def failure_evidence(self, row):
+        """Keep bounded diagnostics in summary.json before discarding large run data."""
+        directory = self.output / row['run_name']
+        evidence = {'result': read_json(directory / 'result.json', {}), 'logs': {}}
+        session = read_json(directory / 'session.json', {})
+        evidence['session'] = {k: session[k] for k in (
+            'cuda_device_assignment', 'simulator_execution', 'configured_modules',
+            'recording_errors', 'recording_status') if k in session}
+        # Keep process errors even if later cleanup output pushed them out of the
+        # launcher's ring buffer. Bound each stream; do not retain huge trajectories.
+        for name in ('RAYFRONTS', 'ISAAC', 'ROBOT', 'AUTO', 'STATUS', 'EPISODE', 'EVALUATION', 'LVLM'):
+            errors, tail = collections.deque(maxlen=24), collections.deque(maxlen=16)
+            for path in sorted(directory.glob(name + '.log*'), key=lambda p: p.stat().st_mtime):
+                with path.open(errors='replace') as stream:
+                    context = 0
+                    for line in stream:
+                        line = line.rstrip()[:1000]
+                        tail.append(line)
+                        if re.search(r'traceback|error|exception|failed|failsafe|out of memory', line, re.I):
+                            context = 6
+                        if context:
+                            errors.append(line)
+                            context -= 1
+            if errors or tail:
+                evidence['logs'][name] = {'errors': list(errors), 'tail': list(tail)}
+        # One compressed diagnostic archive per batch, kept separate from valid
+        # episode directories. Preserve raw context instead of only a verdict.
+        if not directory.is_dir():
+            evidence['archive_note'] = 'No attempt directory was created; see failure_detail.'
+            return evidence
+        prefix = row['run_name'] + '/attempt-' + str(row['attempt_count'])
+        with zipfile.ZipFile(self.output / 'diagnostics.zip', 'a',
+                             compression=zipfile.ZIP_DEFLATED) as archive:
+            for path in sorted(directory.iterdir()):
+                if not path.is_file() or not (
+                        path.suffix == '.log' or
+                        path.name in ('result.json', 'session.json', 'source_snapshot.json',
+                                      'events.jsonl', 'flight_trajectory.jsonl')):
+                    continue
+                cap = None if path.suffix == '.json' else (
+                    2 * 1024 * 1024 if path.suffix == '.log' else 512 * 1024)
+                with path.open('rb') as stream:
+                    size = path.stat().st_size
+                    stream.seek(max(0, size - cap) if cap else 0)
+                    data = stream.read(cap) if cap else stream.read()
+                if path.suffix == '.jsonl' and size > cap:
+                    data = data.partition(b'\n')[2]
+                archive.writestr(prefix + '/' + path.name, data)
+        evidence['archive'] = 'diagnostics.zip:' + prefix
+        evidence['archive_note'] = 'Logs: last 2 MiB each; JSON complete; telemetry: last 512 KiB on line boundaries.'
+        return evidence
+
     def attempt(self, plan, row):
         directory = self.output / row['run_name']
         directory.mkdir()
@@ -546,7 +601,8 @@ class Batch:
                         log('有效记录已保存：' + row['run_name'])
                         break
                     row['failures'].append(dict(attempt=row['attempt_count'], status=row['status'],
-                        detail=row.get('failure_detail'), time=datetime.datetime.now().astimezone().isoformat()))
+                        detail=row.get('failure_detail'), evidence=self.failure_evidence(row),
+                        time=datetime.datetime.now().astimezone().isoformat()))
                     self.save()
                     # Invalid large logs/trajectory files are discarded; compact causes
                     # and attempt counts remain in the SAME batch's summary.json.
@@ -628,7 +684,7 @@ def main(argv):
         print(json.dumps(dict(output=str(output), total_runs=len(plans),
             configuration={k: getattr(opts, k) for k in CONFIG_KEYS},
             method_counts=dict(collections.Counter(p['method'] for p in plans)),
-            examples=[{k: p[k] for k in ('run_name', 'task', 'target_count', 'planner_commands')} for p in plans[:4]],
+            examples=[{k: p[k] for k in ('run_name', 'task', 'pose', 'pose_revision', 'target_count', 'planner_commands')} for p in plans[:4]],
             paper_exact_reproduction=False, note='论文任务/方法；Isaac 6.0、4 场景、本地起点/预算/半径，PPL 无 oracle 不计算'), ensure_ascii=False, indent=2))
         return 0
     hashes, repos = source_snapshot()
@@ -641,7 +697,8 @@ def main(argv):
     # Exact Isaac/robot image configuration and GPU UUIDs are additionally recorded
     # by each existing SessionRecorder; these are not inferred from host GPU count.
     manifest = dict(schema_version=1, experiment_type='comparison', configuration={k: getattr(opts, k) for k in CONFIG_KEYS},
-        plans=plans, source_sha256=hashes, repositories=repos, scene_resources=resources,
+        plans=plans, start_checks={s: starts[s] for s in opts.scenes},
+        source_sha256=hashes, repositories=repos, scene_resources=resources,
         images=images, total_runs=len(plans), created_at=datetime.datetime.now().astimezone().isoformat(),
         paper='https://arxiv.org/html/2509.23563v1#A5', paper_exact_reproduction=False,
         note='Only available four scenes; geometry-checked local starts; local 1800s/6m/5m defaults. No oracle PPL. Algorithms are not tuned by this runner.')
