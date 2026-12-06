@@ -31,7 +31,6 @@ ABLATIONS = {
 }
 
 NAVIGATION_SENSOR_KEYS = ('left_camera_info', 'right_camera_info', 'stereo_disparity', 'local_planner')
-FLIGHT_LINK_GRACE_SECONDS = 5.0  # Host supervision only; never sends flight commands.
 
 # Shared by the startup gate and passive telemetry; never publishes sensor data.
 NAVIGATION_SENSOR_HELPER = r'''
@@ -309,6 +308,7 @@ class Episode:
         self.last_local_sequence = None
         self.last_local_sim = None
         self.link_lost_since = None
+        self.link_grace = args.data_timeout  # Same existing wall-time data watchdog.
         self.result = {'schema_version': 1, 'status': 'waiting_for_navigation',
             'method': args.method, 'method_label': METHODS[args.method], 'seed': args.seed,
             'task_type': task_kind(args), 'experiment_type': experiment_kind(args),
@@ -326,7 +326,7 @@ class Episode:
             'episode_wall_timeout_s': args.episode_wall_timeout,
             'required_sensor_streams': list(NAVIGATION_SENSOR_KEYS),
             'local_planner_health_semantics': 'debug heartbeat only; execution is verified separately',
-            'flight_link_supervision': dict(disconnect_grace_wall_s=FLIGHT_LINK_GRACE_SECONDS,
+            'flight_link_supervision': dict(disconnect_grace_wall_s=self.link_grace,
                 confirmed_disarm_or_mode_change='immediate failure when connected',
                 scoring_during_unconfirmed_link='no goal arrivals; simulation budget continues',
                 interruptions=[]),
@@ -399,18 +399,18 @@ class Episode:
                 gap = dict(start_sim_s=self.last_sim, recovered=False)
                 self.result['flight_link_supervision']['interruptions'].append(gap)
                 self.event_sink('flight_link_interrupted', sim_time_s=self.last_sim,
-                                grace_wall_s=FLIGHT_LINK_GRACE_SECONDS)
-                self.emit('EPISODE', '飞控连接暂未确认；暂停目标判定，等待最多 5 秒恢复，不发送控制指令。')
-            if now-self.link_lost_since >= FLIGHT_LINK_GRACE_SECONDS:
-                self.finish('flight_state_changed', '飞控失联持续超过 5 秒确认窗口')
+                                grace_wall_s=self.link_grace)
+                self.emit('EPISODE', f'飞控连接暂未确认；暂停目标判定，沿用 {self.link_grace:g} 秒数据等待窗口，不发送控制指令。')
+            if now-self.link_lost_since >= self.link_grace:
+                self.finish('flight_state_changed', f'飞控失联持续超过 {self.link_grace:g} 秒数据等待窗口')
             return False
         if not state.get('armed') or state.get('mode') != 'OFFBOARD':
             self.finish('flight_state_changed', '连接正常时确认解除锁定或退出 OFFBOARD')
             return False
         if self.link_lost_since is not None:
             elapsed = now-self.link_lost_since
-            if elapsed >= FLIGHT_LINK_GRACE_SECONDS:
-                self.finish('flight_state_changed', '飞控恢复超过 5 秒确认窗口')
+            if elapsed >= self.link_grace:
+                self.finish('flight_state_changed', f'飞控恢复超过 {self.link_grace:g} 秒数据等待窗口')
                 return False
             self.result['flight_link_supervision']['interruptions'][-1].update(
                 recovered=True, duration_wall_s=elapsed, end_sim_s=self.last_sim)
@@ -576,8 +576,8 @@ class Episode:
         if self.done:
             return
         now = self.now()
-        if self.link_lost_since is not None and now-self.link_lost_since >= FLIGHT_LINK_GRACE_SECONDS:
-            self.finish('flight_state_changed', '飞控失联持续超过 5 秒确认窗口')
+        if self.link_lost_since is not None and now-self.link_lost_since >= self.link_grace:
+            self.finish('flight_state_changed', f'飞控失联持续超过 {self.link_grace:g} 秒数据等待窗口')
             return
         if self.switch_requested_at is not None and self.stage == 0 and now-self.switch_requested_at > 15:
             self.finish('task_switch_timeout', '第二阶段任务未在 /input_prompt 上确认')
