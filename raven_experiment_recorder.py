@@ -290,7 +290,7 @@ class SimulationClockWatchdog:
         self.pauses = []
         self.pause_start = None
 
-    def observe(self, value, age, now):
+    def observe(self, value, age, now, co_stalled=False):
         if value is None or not math.isfinite(age) or age < 0:
             return
         if value != self.value:
@@ -299,8 +299,12 @@ class SimulationClockWatchdog:
                 self.pauses.append((self.pause_start, advanced_at))
             self.pause_start = None
             self.value, self.last_advance = value, advanced_at
-        elif self.clock_age(now) > self.pause_after and self.pause_start is None:
-            # At least one further telemetry report must confirm a frozen clock.
+        elif not co_stalled and self.pause_start is not None:
+            self.pauses.append((self.pause_start, now))
+            self.pause_start = None
+        elif co_stalled and self.clock_age(now) > self.pause_after and self.pause_start is None:
+            # Continuing reports must confirm that odometry/cameras also stopped;
+            # a broken /clock publisher alone must not exempt every data watchdog.
             self.pause_start = self.last_advance + self.pause_after
 
     def clock_age(self, now):
@@ -382,7 +386,7 @@ class Episode:
             'data_watchdog': dict(stream_timeout_active_wall_s=args.data_timeout,
                 clock_stall_timeout_wall_s=args.clock_stall_timeout,
                 pause_after_wall_s=self.clock_watchdog.pause_after,
-                pauses=[], note='Only observed global clock pauses are excluded from stream/link timers; telemetry loss and process exits remain failures.'),
+                pauses=[], note='Pause requires clock, odometry and both CameraInfo streams to stop while telemetry reports continue. Isolated stream loss and process exits remain failures.'),
             'scene_resources': scene_resource_status(args.env),
             'budget_clock': 'simulation /clock', 'start_condition': 'armed OFFBOARD, takeoff complete, Follow Global Plan confirmed',
             'pose_source': '/robot_1/odometry_conversion/odometry (MAVROS estimate)',
@@ -479,7 +483,10 @@ class Episode:
             return
         self.last_event, self.telemetry = now, event
         values, ages = event['values'], event['ages']
-        self.clock_watchdog.observe(values.get('clock'), ages.get('clock', math.inf), now)
+        co_stalled = all(k in ages and math.isfinite(ages[k]) and
+                         ages[k] >= self.clock_watchdog.pause_after
+                         for k in ('odom', 'left_camera_info', 'right_camera_info'))
+        self.clock_watchdog.observe(values.get('clock'), ages.get('clock', math.inf), now, co_stalled)
         self.result['data_watchdog']['pauses'] = [dict(
             start_wall_elapsed_s=a-self.created, end_wall_elapsed_s=b-self.created,
             duration_wall_s=b-a) for a, b in self.clock_watchdog.pauses]
