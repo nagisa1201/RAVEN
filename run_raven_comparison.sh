@@ -838,7 +838,8 @@ def main(argv):
         source_sha256=hashes, repositories=repos, scene_resources=resources,
         runtime_supervision=dict(kit_task_workers=int(os.environ.get('RAVEN_KIT_WORKERS', '1')),
             stream_time_basis='wall_seconds_excluding_observed_clock_pauses',
-            stationary_policy='record_and_continue_full_budget', ack_time_basis='simulation_seconds'),
+            stationary_policy='record_and_continue_full_budget', ack_time_basis='simulation_seconds',
+            global_plan_trigger='airborne_and_observation_ready_without_path_precondition'),
         images=images, total_runs=len(plans), created_at=datetime.datetime.now().astimezone().isoformat(),
         paper='https://arxiv.org/html/2509.23563v1#A5', paper_exact_reproduction=False,
         note='Only available four scenes; geometry-checked local starts; local 1800s/6m/5m defaults. No oracle PPL. Algorithms are not tuned by this runner.')

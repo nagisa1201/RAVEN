@@ -467,7 +467,10 @@ class AutoStart:
                 print('AUTO takeoff complete confirmed (armed + OFFBOARD + IN_AIR + takeoff_complete)', flush=True)
                 self.move('WAIT_PLAN' if self.plan else 'DONE')
         elif self.phase == 'WAIT_PLAN':
-            if self.airborne() and self.truth(self.observation, 60) and self.truth('path', 30):
+            # The original Global Plan action enables the random-walk planner,
+            # which may produce the first path. Do not wait for that output
+            # before issuing the action that starts its producer.
+            if self.airborne() and self.truth(self.observation, 60):
                 if self.truth('global_plan_commanded') and self.truth('actions') and 'Follow Global Plan' in self.values['actions']:
                     self.move('DONE')
                 else:
@@ -557,7 +560,7 @@ def arguments(argv=None):
     parser.add_argument('--low-vram', action='store_true',
                         help='关闭 Isaac 观察窗口/视口刷新，RayFronts 使用 expandable_segments；不改算法或传感器')
     parser.add_argument('--auto-takeoff', action='store_true', help='就绪后自动执行 Arm and Takeoff')
-    parser.add_argument('--auto-plan', action='store_true', help='起飞完成且观测/路径就绪后自动执行 Global Plan；不隐含自动起飞')
+    parser.add_argument('--auto-plan', action='store_true', help='起飞完成且观测就绪后自动执行 Global Plan；由原规划器生成路径，不隐含自动起飞')
     parser.add_argument('--auto-timeout', type=float, default=900,
                         help='自动流程每阶段现实时间上限，默认 900；指令确认等待 15 仿真秒，另受 /clock 停滞保护')
     for key in ('x', 'y', 'z', 'qx', 'qy', 'qz', 'qw'):
