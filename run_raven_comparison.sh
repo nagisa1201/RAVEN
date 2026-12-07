@@ -86,7 +86,7 @@ REVIEWED_RUNTIME_TRANSITIONS = {
         '7dab81ab033b8e5f302811d17dec99e1aa455cd456da976b45e7717a2cb1accb'),
     'RayFronts/rayfronts/mapping/semantic_ray_frontiers_map.py': (
         '05a9446af5b3e4a00399552f09185ca10d636058aadfa0b04fdecda15c665e6c',
-        'a3b872b9e338307729ae90ec98f9f6e0274dde781b7b5fed5feea8e18ae97b81'),
+        '25274f7d86220188dffe0ce2790bc20c020a64fc302adbfe73c842347a18e150'),
 }
 
 
