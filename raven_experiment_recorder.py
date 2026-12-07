@@ -276,6 +276,47 @@ def scene_resource_status(scene):
     return dict(json.loads(path.read_text()), report_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
 
 
+class SimulationClockWatchdog:
+    """Exclude observed /clock pauses from individual stream silence timers.
+
+    This affects supervision only. Simulation time and the scoring budget are
+    never shifted. Missing telemetry itself is NOT evidence of a clock pause.
+    """
+    pause_after = 5.0
+
+    def __init__(self):
+        self.value = None
+        self.last_advance = None
+        self.pauses = []
+        self.pause_start = None
+
+    def observe(self, value, age, now):
+        if value is None or not math.isfinite(age) or age < 0:
+            return
+        if value != self.value:
+            advanced_at = now - age
+            if self.pause_start is not None and advanced_at > self.pause_start:
+                self.pauses.append((self.pause_start, advanced_at))
+            self.pause_start = None
+            self.value, self.last_advance = value, advanced_at
+        elif self.clock_age(now) > self.pause_after and self.pause_start is None:
+            # At least one further telemetry report must confirm a frozen clock.
+            self.pause_start = self.last_advance + self.pause_after
+
+    def clock_age(self, now):
+        return math.inf if self.last_advance is None else max(0., now-self.last_advance)
+
+    def elapsed(self, since, now):
+        intervals = list(self.pauses)
+        if self.pause_start is not None:
+            intervals.append((self.pause_start, now))
+        excluded = sum(max(0., min(end, now)-max(start, since)) for start, end in intervals)
+        return max(0., now-since-excluded)
+
+    def stream_age(self, age, now):
+        return self.elapsed(now-age, now) if math.isfinite(age) else math.inf
+
+
 class Episode:
     """Host-side scoring only. All local protocol choices are recorded explicitly."""
     def __init__(self, args, run_dir, emit, now=time.monotonic, goal_loader=None, event_sink=None,
@@ -309,6 +350,7 @@ class Episode:
         self.last_local_sim = None
         self.link_lost_since = None
         self.link_grace = args.data_timeout  # Same existing wall-time data watchdog.
+        self.clock_watchdog = SimulationClockWatchdog()
         self.result = {'schema_version': 1, 'status': 'waiting_for_navigation',
             'method': args.method, 'method_label': METHODS[args.method], 'seed': args.seed,
             'task_type': task_kind(args), 'experiment_type': experiment_kind(args),
@@ -333,7 +375,12 @@ class Episode:
             'navigation_execution': dict(local_segments_after_start=0,
                 max_displacement_from_start_m=0., confirmed=False,
                 review_guard_sim_s=60., stationary_radius_m=0.5,
-                note='Passive audit only; no recovery commands. A review stop is not an algorithm failure.'),
+                stationary_reviews=[],
+                note='Passive audit only; stationary/no-path is retained through the full budget, not retried for a better score.'),
+            'data_watchdog': dict(stream_timeout_active_wall_s=args.data_timeout,
+                clock_stall_timeout_wall_s=args.clock_stall_timeout,
+                pause_after_wall_s=self.clock_watchdog.pause_after,
+                pauses=[], note='Only observed global clock pauses are excluded from stream/link timers; telemetry loss and process exits remain failures.'),
             'scene_resources': scene_resource_status(args.env),
             'budget_clock': 'simulation /clock', 'start_condition': 'armed OFFBOARD, takeoff complete, Follow Global Plan confirmed',
             'pose_source': '/robot_1/odometry_conversion/odometry (MAVROS estimate)',
@@ -401,14 +448,14 @@ class Episode:
                 self.event_sink('flight_link_interrupted', sim_time_s=self.last_sim,
                                 grace_wall_s=self.link_grace)
                 self.emit('EPISODE', f'飞控连接暂未确认；暂停目标判定，沿用 {self.link_grace:g} 秒数据等待窗口，不发送控制指令。')
-            if now-self.link_lost_since >= self.link_grace:
+            if self.clock_watchdog.elapsed(self.link_lost_since, now) >= self.link_grace:
                 self.finish('flight_state_changed', f'飞控失联持续超过 {self.link_grace:g} 秒数据等待窗口')
             return False
         if not state.get('armed') or state.get('mode') != 'OFFBOARD':
             self.finish('flight_state_changed', '连接正常时确认解除锁定或退出 OFFBOARD')
             return False
         if self.link_lost_since is not None:
-            elapsed = now-self.link_lost_since
+            elapsed = self.clock_watchdog.elapsed(self.link_lost_since, now)
             if elapsed >= self.link_grace:
                 self.finish('flight_state_changed', f'飞控恢复超过 {self.link_grace:g} 秒数据等待窗口')
                 return False
@@ -423,10 +470,18 @@ class Episode:
         if self.done:
             return
         now = self.now()
+        if self.started is not None and now-self.last_event > self.args.data_timeout:
+            self.finish('telemetry_stale', '遥测整体中断超过数据上限，不能将未知间隔视为仿真暂停')
+            return
         self.last_event, self.telemetry = now, event
         values, ages = event['values'], event['ages']
+        self.clock_watchdog.observe(values.get('clock'), ages.get('clock', math.inf), now)
+        self.result['data_watchdog']['pauses'] = [dict(
+            start_wall_elapsed_s=a-self.created, end_wall_elapsed_s=b-self.created,
+            duration_wall_s=b-a) for a, b in self.clock_watchdog.pauses]
         self.result['navigation_sensor_health'] = {
-            k: {'valid': bool(values.get(k)), 'age_wall_s': ages.get(k)}
+            k: {'valid': bool(values.get(k)), 'age_wall_s': ages.get(k),
+                'active_age_wall_s': self.clock_watchdog.stream_age(ages[k], now) if k in ages else None}
             for k in NAVIGATION_SENSOR_KEYS}
         def fresh(key, limit=5.):
             return key in values and 0 <= ages.get(key, math.inf) <= limit
@@ -480,7 +535,7 @@ class Episode:
         elapsed = sim - self.start_sim
         self.result.update(elapsed_sim_s=elapsed, elapsed_wall_s=now-self.started)
         for key in NAVIGATION_SENSOR_KEYS:
-            if not values.get(key) or ages.get(key, math.inf) > self.args.data_timeout:
+            if not values.get(key) or self.clock_watchdog.stream_age(ages.get(key, math.inf), now) > self.args.data_timeout:
                 self.finish('sensor_pipeline_failed', f'{key} 缺失、无效或超过数据时限；不是算法搜索失败')
                 return
         execution = self.result['navigation_execution']
@@ -502,9 +557,12 @@ class Episode:
                 fresh('planner_stuck') and values['planner_stuck'] and
                 fresh('local_planner_candidates') and
                 values['local_planner_candidates'].get('free_trajectories') == 0):
-            self.finish('navigation_review_required',
-                '持续 60 仿真秒停留在 0.5m 范围内、无实际局部轨迹、规划器报告卡住且无可行候选；原因待复核，不计算法失败')
-            return
+            if not execution['stationary_reviews'] or execution['stationary_reviews'][-1]['anchor_sim_s'] != self.stationary_since:
+                review = dict(anchor_sim_s=self.stationary_since, observed_sim_s=sim,
+                    candidate_point_counts=values['local_planner_candidates'])
+                execution['stationary_reviews'].append(review)
+                self.event_sink('navigation_stationary_review', sim_time_s=sim, **review)
+                self.emit('EPISODE', '持续停留且无可行局部轨迹；只记录，不提前结束、不自动恢复，继续原仿真预算。')
         if elapsed > self.args.episode_seconds:
             # Link confirmation must not grant extra scoring/distance samples
             # beyond the unchanged simulation budget.
@@ -579,7 +637,14 @@ class Episode:
         if self.done:
             return
         now = self.now()
-        if self.link_lost_since is not None and now-self.link_lost_since >= self.link_grace:
+        if now-self.last_event > self.args.data_timeout:
+            if self.started is not None:
+                self.finish('telemetry_stale', '记录器遥测整体中断；不能据此推断仿真暂停')
+                return
+        if self.started is not None and self.clock_watchdog.clock_age(now) > self.args.clock_stall_timeout:
+            self.finish('simulation_clock_stalled', '遥测仍在，但 /clock 超过现实时间保护上限未推进')
+            return
+        if self.link_lost_since is not None and self.clock_watchdog.elapsed(self.link_lost_since, now) >= self.link_grace:
             self.finish('flight_state_changed', f'飞控失联持续超过 {self.link_grace:g} 秒数据等待窗口')
             return
         if self.switch_requested_at is not None and self.stage == 0 and now-self.switch_requested_at > 15:
@@ -594,8 +659,9 @@ class Episode:
             event = self.telemetry or {'ages': {}}
             for key in ('clock', 'odom', self.observation, 'state', 'actions') + NAVIGATION_SENSOR_KEYS:
                 age = event['ages'].get(key, math.inf) + now-self.last_event
-                if age > self.args.data_timeout:
-                    self.finish('data_stale', f'{key} 未更新 {age:.1f}s')
+                active_age = self.clock_watchdog.stream_age(age, now)
+                if active_age > self.args.data_timeout:
+                    self.finish('data_stale', f'{key} 未更新 {age:.1f} 现实秒，其中 {active_age:.1f}s 不属于已观测的仿真暂停')
                     break
         if not self.done and now-self.last_report >= 10:
             self.last_report = now
@@ -751,6 +817,7 @@ class SessionRecorder:
                         'RayFronts/rayfronts/behaviors/lvlm_behavior.py',
                         'RayFronts/rayfronts/visualizers/ros.py',
                         'RayFronts/rayfronts/vlfm_manager.py', 'RayFronts/run_mapping_server_rosnode.sh',
+                        'RayFronts/rayfronts/mapping/semantic_ray_frontiers_map.py',
                         'RayFronts/run_vlfm.sh', 'LVLM/baseline.py', 'LVLM/internvl3.py',
                         'AirStack/robot/ros_ws/src/autonomy/3_local/b_planners/droan_gl/src/gl_interface.cpp',
                         'AirStack/robot/ros_ws/src/autonomy/3_local/b_planners/droan_gl/include/droan_gl/gl_interface.hpp',

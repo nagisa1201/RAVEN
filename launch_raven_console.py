@@ -138,7 +138,8 @@ from behavior_tree_msgs.msg import BehaviorTreeCommand, BehaviorTreeCommands, St
 from rclpy.qos import qos_profile_sensor_data
 
 class AutoStart:
-    # Wall seconds: simulation can run slower than real time while loading.
+    # ACK/synchronization use simulation seconds, matching behavior-tree timers.
+    # Independent wall watchdogs still bound a paused or dead simulator.
     PREARM_CHECK = 1 << 28
     MAX_ATTEMPTS = 3
     ARM_TIMEOUT = 30.0
@@ -162,6 +163,8 @@ class AutoStart:
         self.last_report = 0.0
         self.ready_since = None
         self.sent_at = None
+        self.sent_sim = None
+        self.phase_sim = None
         self.attempts = 0
         self.owns_takeoff = False
         self.ever_armed_or_airborne = False
@@ -302,7 +305,15 @@ class AutoStart:
     def move(self, phase):
         self.phase = phase
         self.phase_start = time.monotonic()
+        self.phase_sim = self.sim_seconds()
         print('AUTO -> ' + phase, flush=True)
+
+    def sim_seconds(self):
+        return None if self.clock_value is None else self.clock_value[0] + self.clock_value[1] / 1e9
+
+    def sim_elapsed(self, origin):
+        current = self.sim_seconds()
+        return 0. if origin is None or current is None else max(0., current-origin)
 
     def send(self, selected):
         msg = BehaviorTreeCommands()
@@ -316,6 +327,7 @@ class AutoStart:
             msg.commands.append(command)
         self.pub.publish(msg)
         self.sent_at = time.monotonic()
+        self.sent_sim = self.sim_seconds()
         print('AUTO SEND ONCE: ' + selected, flush=True)
 
     def start_takeoff(self):
@@ -337,6 +349,7 @@ class AutoStart:
         msg.commands.append(command)
         self.pub.publish(msg)
         self.sent_at = time.monotonic()
+        self.sent_sim = self.sim_seconds()
         self.ready_since = None
         print('AUTO arm not confirmed after %.0fs; clearing failed takeoff request (attempt %d/%d); %s%s' %
               (self.ARM_TIMEOUT, self.attempts, self.MAX_ATTEMPTS, self.wait_reason(),
@@ -367,6 +380,9 @@ class AutoStart:
             return
         if now - self.phase_start > self.timeout:
             self.fail('automatic startup timed out; no further commands will be sent')
+        if (self.phase not in ('WAIT_READY', 'DONE') and 'clock' in self.seen and
+                now-self.seen['clock'] > float(os.environ.get('RAVEN_CLOCK_STALL_TIMEOUT', '180'))):
+            self.fail('simulation clock stalled; wall watchdog expired, no command resend')
         if now - self.last_report >= 10:
             self.last_report = now
             state = self.values.get('state')
@@ -393,7 +409,7 @@ class AutoStart:
             if self.truth('auto_takeoff_commanded') and self.seen['auto_takeoff_commanded'] >= self.sent_at:
                 print('AUTO takeoff request acknowledged; this does not confirm arming', flush=True)
                 self.move('WAIT_ARMED')
-            elif now - self.sent_at > self.ACK_TIMEOUT:
+            elif self.sim_elapsed(self.sent_sim) > self.ACK_TIMEOUT:
                 self.fail('takeoff request not acknowledged; not retrying')
         elif self.phase == 'WAIT_ARMED':
             if self.fresh('state') and self.values['state'].connected and self.values['state'].armed:
@@ -413,7 +429,7 @@ class AutoStart:
             if self.fresh('state') and self.values['state'].connected and self.values['state'].armed:
                 print('AUTO FCU state synchronized: armed=true confirmed; ' + self.state_snapshot(), flush=True)
                 self.move('WAIT_TAKEOFF')
-            elif now - self.phase_start >= self.STATE_SYNC_TIMEOUT:
+            elif self.sim_elapsed(self.phase_sim) >= self.STATE_SYNC_TIMEOUT:
                 self.fail('FCU state synchronization timed out after takeoff/arming evidence; not retrying')
         elif self.phase == 'RESET_TAKEOFF':
             if self.ever_armed_or_airborne:
@@ -428,7 +444,7 @@ class AutoStart:
                     self.fail('arming failed: maximum takeoff attempts reached')
                 self.retry_at = now + self.RETRY_DELAY
                 self.move('RETRY_WAIT')
-            elif now - self.sent_at > self.ACK_TIMEOUT:
+            elif self.sim_elapsed(self.sent_sim) > self.ACK_TIMEOUT:
                 self.fail('failed takeoff request/Arm action did not deactivate; not retrying')
         elif self.phase == 'RETRY_WAIT':
             if self.ever_armed_or_airborne:
@@ -465,7 +481,7 @@ class AutoStart:
                     and 'Follow Global Plan' in self.values['actions']):
                 print('AUTO following global plan confirmed; automatic startup finished', flush=True)
                 self.move('DONE')
-            elif now - self.sent_at > self.ACK_TIMEOUT:
+            elif self.sim_elapsed(self.sent_sim) > self.ACK_TIMEOUT:
                 self.fail('Global Plan not confirmed; not retrying')
 
 def main():
@@ -536,14 +552,16 @@ def arguments(argv=None):
         help='体素航点到达距离，单位米；作者原版为 3 米，独立于评分半径',
     )
     parser.add_argument('--episode-wall-timeout', type=float, default=10800, help='评估的真实时间保护上限，默认 10800 秒（3 小时）')
-    parser.add_argument('--data-timeout', type=float, default=60, help='评估中关键数据持续中断的真实秒数，默认 60')
+    parser.add_argument('--data-timeout', type=float, default=60, help='关键数据中断的现实秒数（扣除已观测的全局 /clock 暂停），默认 60')
+    parser.add_argument('--clock-stall-timeout', type=float, default=180,
+                        help='遥测正常时允许 /clock 连续暂停的现实秒数；不增加仿真预算')
     parser.add_argument('--min-free-vram', type=float, default=512, help='评估时空闲显存连续 5 秒低于该 MiB 值则记录资源不足并结束；默认 512，0 关闭；不能保证捕获瞬时 OOM')
     parser.add_argument('--low-vram', action='store_true',
                         help='关闭 Isaac 观察窗口/视口刷新，RayFronts 使用 expandable_segments；不改算法或传感器')
     parser.add_argument('--auto-takeoff', action='store_true', help='就绪后自动执行 Arm and Takeoff')
     parser.add_argument('--auto-plan', action='store_true', help='起飞完成且观测/路径就绪后自动执行 Global Plan；不隐含自动起飞')
     parser.add_argument('--auto-timeout', type=float, default=900,
-                        help='自动流程每个等待阶段的超时秒数，默认 900；指令确认超时为 15 秒')
+                        help='自动流程每阶段现实时间上限，默认 900；指令确认等待 15 仿真秒，另受 /clock 停滞保护')
     for key in ('x', 'y', 'z', 'qx', 'qy', 'qz', 'qw'):
         parser.add_argument('--' + key, type=float, help='覆盖出生位置/四元数')
     parser.add_argument('--restart', action='store_true', help='停止已有 RAVEN 容器，重新启动仿真')
@@ -569,7 +587,7 @@ def arguments(argv=None):
         parser.error('--auto-timeout 必须为有限正数')
     if (args.episode_seconds is None) != (args.goal_radius is None):
         parser.error('--episode-seconds 和 --goal-radius 必须一起指定；不隐含论文原值')
-    for key in ('episode_seconds', 'goal_radius', 'waypoint_radius', 'episode_wall_timeout', 'data_timeout'):
+    for key in ('episode_seconds', 'goal_radius', 'waypoint_radius', 'episode_wall_timeout', 'data_timeout', 'clock_stall_timeout'):
         value = getattr(args, key)
         if value is not None and (not math.isfinite(value) or value <= 0):
             parser.error('--' + key.replace('_', '-') + ' 必须为有限正数')
@@ -983,6 +1001,12 @@ class Console:
             self.spawn('DOCKER-' + name, ['docker', 'logs', '--follow', '--since', '1m', name])
         scene = '/isaac-sim/AirStack/simulation/isaac-sim/launch_scripts/' + self.args.env + '_Launch.py'
         offline_kit = ' --/app/extensions/registryEnabled=false' if self.env.get('RAVEN_OFFLINE') == '1' else ''
+        # Kit's global syncLoads already defaults to true. This separate switch
+        # waits per material; it does not replace assets or change render quality.
+        material_sync = self.env.get('RAVEN_PER_MATERIAL_SYNC', '1') == '1'
+        material_flags = ' --/rtx/hydra/perMaterialSyncLoads=true' if material_sync else ''
+        self.recorder.metadata['simulator_execution']['per_material_sync_loads'] = material_sync
+        self.recorder.save()
         isaac_env = {'CUDA_VISIBLE_DEVICES': self.gpu_assignment['sim']['uuid'],
                      'PLAY_SIM_ON_START': 'true', 'RAVEN_HEADLESS': '1' if self.args.low_vram else '0',
                      'RAVEN_SIM_MULTI_GPU': self.env.get('RAVEN_SIM_MULTI_GPU', '0'),
@@ -990,7 +1014,7 @@ class Console:
         self.spawn('ISAAC', self.exec_cmd('isaac-sim',
                    'run_isaac_python ' + shlex.quote(scene) +
                    ' --ext-folder /isaac-sim/.local/share/ov/data/documents/Kit/shared/exts' +
-                   ' --/crashreporter/preserveDump=true' + offline_kit,
+                   ' --/crashreporter/preserveDump=true' + offline_kit + material_flags,
                    isaac_env))
         launch = shlex.join(['ros2', 'launch', self.env.get('ROBOT_LAUNCH_PACKAGE', 'robot_bringup'),
                              self.env.get('ROBOT_LAUNCH_FILE', 'robot.launch.xml')])
@@ -1028,7 +1052,8 @@ class Console:
             self.spawn('AUTO', self.exec_cmd(robot, 'sws && exec python3 -u -c ' + shlex.quote(AUTO_HELPER),
                        {'RAVEN_AUTO_TAKEOFF': str(int(self.args.auto_takeoff)),
                         'RAVEN_AUTO_PLAN': str(int(self.args.auto_plan)),
-                        'RAVEN_AUTO_TIMEOUT': str(self.args.auto_timeout)}))
+                        'RAVEN_AUTO_TIMEOUT': str(self.args.auto_timeout),
+                        'RAVEN_CLOCK_STALL_TIMEOUT': str(self.args.clock_stall_timeout)}))
         self.emit('STATUS', '所有启动命令已发出，等待模型/场景加载及 DATA 心跳；'
                   f'自动起飞={self.args.auto_takeoff}，自动跟随全局规划={self.args.auto_plan}。')
 

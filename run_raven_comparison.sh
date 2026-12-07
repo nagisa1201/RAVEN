@@ -77,6 +77,13 @@ FINAL = ('all_goals_reached', 'budget_exhausted')
 CLEANUP_TIMEOUT = 180
 RUNTIME_FIX_FILES = {'launch_raven_console.py', 'raven_experiment_recorder.py',
                      'run_raven_comparison.sh', 'LOCAL_CHANGES.md'}
+# Exact, tested storage-only transition; never allow arbitrary mapper edits to
+# inherit old results merely because they touch the same source file.
+EQUIVALENT_SOURCE_TRANSITIONS = {
+    'RayFronts/rayfronts/mapping/semantic_ray_frontiers_map.py': (
+        '05a9446af5b3e4a00399552f09185ca10d636058aadfa0b04fdecda15c665e6c',
+        'a3b872b9e338307729ae90ec98f9f6e0274dde781b7b5fed5feea8e18ae97b81'),
+}
 
 
 class InfrastructureUnavailable(RuntimeError):
@@ -140,7 +147,8 @@ def build_plans(opts, output):
                             '--repeat-index', start['start_id'][1:], '--auto-takeoff', '--auto-plan',
                             '--keep-random-walk', '--episode-seconds', str(opts.episode_seconds),
                             '--episode-wall-timeout', str(opts.wall_timeout), '--auto-timeout', '900',
-                            '--data-timeout', '60', '--min-free-vram', '0',
+                            '--data-timeout', '60', '--clock-stall-timeout', str(opts.stall_timeout),
+                            '--min-free-vram', '0',
                             '--goal-radius', str(opts.goal_radius), '--waypoint-radius', str(opts.waypoint_radius),
                             '--log-dir', str(output / name)]
                         if second:
@@ -224,10 +232,10 @@ def validate_result(row, plan, headless):
             result.get('navigation_sensor_health', {}).get(k, {}).get('valid')
             for k in records.NAVIGATION_SENSOR_KEYS):
         reasons.append('sensor audit missing')
-    # Do not reject a zero/partial score or short path: that would bias the baseline.
-    # A run whose flight execution never started is a separately reported problem.
-    if result.get('navigation_execution', {}).get('confirmed') is not True:
-        reasons.append('navigation execution not confirmed')
+    # Once the navigation gate was acknowledged, remaining stationary with a
+    # healthy stack is an algorithm outcome. Do not retry for a better score.
+    if result.get('start_sim_time_s') is None:
+        reasons.append('navigation start gate not confirmed')
     sim = session.get('simulator_execution', {})
     if sim.get('headless') != headless or sim.get('multi_gpu') is not False:
         reasons.append('simulator execution mismatch')
@@ -258,7 +266,10 @@ def behavior_evidence(line):
 
 
 def runtime_profile(manifest):
-    content = json.dumps(manifest['source_sha256'], sort_keys=True).encode()
+    data = manifest['source_sha256']
+    if 'runtime_supervision' in manifest:
+        data = dict(source_sha256=data, runtime_supervision=manifest['runtime_supervision'])
+    content = json.dumps(data, sort_keys=True).encode()
     return 'runtime-' + hashlib.sha256(content).hexdigest()[:12]
 
 
@@ -280,13 +291,16 @@ def carry_valid_results(source, output, manifest, rows):
                 raise ValueError('复用来源配置不一致：' + key)
         differences = {p for p in set(old['source_sha256']) | set(manifest['source_sha256'])
                        if old['source_sha256'].get(p) != manifest['source_sha256'].get(p)}
-        if differences - RUNTIME_FIX_FILES:
-            raise ValueError('算法/场景源文件有变化，拒绝混用：' + ', '.join(sorted(differences - RUNTIME_FIX_FILES)))
+        equivalent = {p for p, pair in EQUIVALENT_SOURCE_TRANSITIONS.items()
+                      if (old['source_sha256'].get(p), manifest['source_sha256'].get(p)) == pair}
+        unsupported = differences - RUNTIME_FIX_FILES - equivalent
+        if unsupported:
+            raise ValueError('算法/场景源文件有变化，拒绝混用：' + ', '.join(sorted(unsupported)))
         old_plans = {p['run_name']: p for p in old['plans']}
         previous = {r['run_name']: r for r in old_rows}
         if set(previous) != {p['run_name'] for p in manifest['plans']}:
             raise ValueError('复用来源的计划列表不一致')
-        carried = []
+        carried, retained_censored_successors = [], []
         for plan, row in zip(manifest['plans'], rows):
             old_plan, old_row = old_plans[plan['run_name']], previous[plan['run_name']]
             for key in ('protocol', 'method', 'pose', 'pose_revision', 'planner_commands'):
@@ -303,6 +317,15 @@ def carry_valid_results(source, output, manifest, rows):
             validate_result(checked, plan, manifest['configuration']['headless'])
             if not checked['valid_episode']:
                 raise ValueError('来源有效结果复核不通过：' + plan['run_name'])
+            if any(f['status'] == 'navigation_review_required' for f in old_row.get('failures', [])):
+                # Keep the later completed trial, but do not silently select it
+                # over a stationary predecessor discarded by the old supervisor.
+                retained = dict(run_name=plan['run_name'], result_file=str(original),
+                    result_sha256=old_row['result_sha256'],
+                    reason='Valid completed result retained; repeat independently without the old stationary-censoring rule.')
+                row['prior_valid_result'] = retained
+                retained_censored_successors.append(retained)
+                continue
             destination = output / plan['run_name']
             shutil.copytree(original.parent, destination)
             if sha(destination / 'result.json') != old_row['result_sha256']:
@@ -320,9 +343,17 @@ def carry_valid_results(source, output, manifest, rows):
         manifest['continuation'] = dict(source_batch=str(source),
             source_manifest_sha256=sha(source / 'manifest.json'),
             changed_runtime_files=sorted(differences), carried_valid_runs=carried,
+            retained_valid_results_with_censored_predecessors=retained_censored_successors,
+            exact_storage_only_transitions={p: EQUIVALENT_SOURCE_TRANSITIONS[p] for p in sorted(equivalent)},
+            censored_attempt_review=[dict(run_name=r['run_name'], attempt=f['attempt'],
+                original_status=f['status'], classification='supervisor_censored',
+                explanation='Stopped after ~60 simulation seconds despite fresh sensors/FCU and planner heartbeat. No proof of process failure; cannot infer full-budget outcome.',
+                later_valid_result_retained=r.get('valid_episode', False),
+                evidence_archive=f.get('evidence', {}).get('archive'))
+                for r in old_rows for f in r.get('failures', []) if f['status'] == 'navigation_review_required'],
             invalid_runs='fresh bounded attempts after runtime fixes; old diagnostics retained in source batch',
             note='Copied results retain original files and runtime profiles; no relabeling as newly run results.')
-        log(f'保留 {len(carried)} 轮已验证有效结果；其他组合在本批次重新尝试')
+        log(f'直接复用 {len(carried)} 轮有效结果；另保留 {len(retained_censored_successors)} 轮有提前截断前序的有效原件，按新监督规则独立复测')
 
 
 class Stack:
@@ -675,6 +706,10 @@ class Batch:
                         self.save()
                         continue
                 while row['attempt_count'] < self.opts.max_attempts:
+                    if (self.output / 'STOP_AFTER_CURRENT').exists():
+                        self.state = 'stopped_after_current'
+                        self.save()
+                        return
                     self.verify_sources()
                     if shutil.disk_usage(self.output).free < self.opts.min_free_gib * 1024**3:
                         raise RuntimeError('结果盘空间低于保护阈值；未删除有效结果，请腾出空间后 --resume')
@@ -797,11 +832,14 @@ def main(argv):
     manifest = dict(schema_version=1, experiment_type='comparison', configuration={k: getattr(opts, k) for k in CONFIG_KEYS},
         plans=plans, start_checks={s: starts[s] for s in opts.scenes},
         source_sha256=hashes, repositories=repos, scene_resources=resources,
+        runtime_supervision=dict(per_material_sync_loads=os.environ.get('RAVEN_PER_MATERIAL_SYNC', '1') == '1',
+            stream_time_basis='wall_seconds_excluding_observed_clock_pauses',
+            stationary_policy='record_and_continue_full_budget', ack_time_basis='simulation_seconds'),
         images=images, total_runs=len(plans), created_at=datetime.datetime.now().astimezone().isoformat(),
         paper='https://arxiv.org/html/2509.23563v1#A5', paper_exact_reproduction=False,
         note='Only available four scenes; geometry-checked local starts; local 1800s/6m/5m defaults. No oracle PPL. Algorithms are not tuned by this runner.')
     if previous:
-        for key in ('source_sha256', 'scene_resources', 'images', 'plans'):
+        for key in ('source_sha256', 'scene_resources', 'images', 'plans', 'runtime_supervision'):
             if previous[key] != manifest[key]:
                 raise RuntimeError('续跑检测到版本/协议变化：' + key + '；请新开批次，避免混组')
         manifest = previous
