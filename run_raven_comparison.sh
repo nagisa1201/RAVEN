@@ -77,9 +77,13 @@ FINAL = ('all_goals_reached', 'budget_exhausted')
 CLEANUP_TIMEOUT = 180
 RUNTIME_FIX_FILES = {'launch_raven_console.py', 'raven_experiment_recorder.py',
                      'run_raven_comparison.sh', 'LOCAL_CHANGES.md'}
-# Exact, tested storage-only transition; never allow arbitrary mapper edits to
-# inherit old results merely because they touch the same source file.
-EQUIVALENT_SOURCE_TRANSITIONS = {
+# Exact reviewed runtime transitions; arbitrary edits to these files must not
+# inherit old results merely because they touch a listed source file.
+REVIEWED_RUNTIME_TRANSITIONS = {
+    # Shared recorder now retains stationary full-budget trials in both runners.
+    'run_batch.py': (
+        'a56a6ed51bec5aac70b5db985da8ed88cdd3ccd8d6d69861016a5233dbb687ad',
+        '7dab81ab033b8e5f302811d17dec99e1aa455cd456da976b45e7717a2cb1accb'),
     'RayFronts/rayfronts/mapping/semantic_ray_frontiers_map.py': (
         '05a9446af5b3e4a00399552f09185ca10d636058aadfa0b04fdecda15c665e6c',
         'a3b872b9e338307729ae90ec98f9f6e0274dde781b7b5fed5feea8e18ae97b81'),
@@ -291,7 +295,7 @@ def carry_valid_results(source, output, manifest, rows):
                 raise ValueError('复用来源配置不一致：' + key)
         differences = {p for p in set(old['source_sha256']) | set(manifest['source_sha256'])
                        if old['source_sha256'].get(p) != manifest['source_sha256'].get(p)}
-        equivalent = {p for p, pair in EQUIVALENT_SOURCE_TRANSITIONS.items()
+        equivalent = {p for p, pair in REVIEWED_RUNTIME_TRANSITIONS.items()
                       if (old['source_sha256'].get(p), manifest['source_sha256'].get(p)) == pair}
         unsupported = differences - RUNTIME_FIX_FILES - equivalent
         if unsupported:
@@ -344,7 +348,7 @@ def carry_valid_results(source, output, manifest, rows):
             source_manifest_sha256=sha(source / 'manifest.json'),
             changed_runtime_files=sorted(differences), carried_valid_runs=carried,
             retained_valid_results_with_censored_predecessors=retained_censored_successors,
-            exact_storage_only_transitions={p: EQUIVALENT_SOURCE_TRANSITIONS[p] for p in sorted(equivalent)},
+            reviewed_runtime_transitions={p: REVIEWED_RUNTIME_TRANSITIONS[p] for p in sorted(equivalent)},
             censored_attempt_review=[dict(run_name=r['run_name'], attempt=f['attempt'],
                 original_status=f['status'], classification='supervisor_censored',
                 explanation='Stopped after ~60 simulation seconds despite fresh sensors/FCU and planner heartbeat. No proof of process failure; cannot infer full-budget outcome.',
@@ -832,7 +836,7 @@ def main(argv):
     manifest = dict(schema_version=1, experiment_type='comparison', configuration={k: getattr(opts, k) for k in CONFIG_KEYS},
         plans=plans, start_checks={s: starts[s] for s in opts.scenes},
         source_sha256=hashes, repositories=repos, scene_resources=resources,
-        runtime_supervision=dict(per_material_sync_loads=os.environ.get('RAVEN_PER_MATERIAL_SYNC', '1') == '1',
+        runtime_supervision=dict(kit_task_workers=int(os.environ.get('RAVEN_KIT_WORKERS', '1')),
             stream_time_basis='wall_seconds_excluding_observed_clock_pauses',
             stationary_policy='record_and_continue_full_budget', ack_time_basis='simulation_seconds'),
         images=images, total_runs=len(plans), created_at=datetime.datetime.now().astimezone().isoformat(),

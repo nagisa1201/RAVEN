@@ -675,7 +675,7 @@ def execute_episode(plan, row):
         actual_behavior and session.get('simulator_execution',{}).get('multi_gpu') is False and
         result.get('required_sensor_streams') == list(records.NAVIGATION_SENSOR_KEYS) and
         all(result.get('navigation_sensor_health',{}).get(k,{}).get('valid') for k in records.NAVIGATION_SENSOR_KEYS) and
-        result.get('navigation_execution',{}).get('confirmed') is True and
+        result.get('start_sim_time_s') is not None and
         session.get('simulator_execution',{}).get('headless') == opts.headless and
         'NVIDIA' in session.get('local_planner_execution',{}).get('opengl_renderer', '') and
         result.get('status') in ('all_goals_reached','budget_exhausted') and
@@ -768,8 +768,8 @@ try:
             raise RuntimeError('Cleanup not confirmed; refusing overlapping experiments: '+str(Path(row['result_file']).parent))
         if ((row['status'] == 'navigation_review_required' and not opts.continue_on_review) or
                 (row['status'] in ('all_goals_reached','budget_exhausted') and
-                 result.get('navigation_execution',{}).get('confirmed') is not True)):
-            row['failure_detail'] = result.get('detail') or 'Actual local trajectory plus displacement not confirmed'
+                 result.get('start_sim_time_s') is None)):
+            row['failure_detail'] = result.get('detail') or 'Navigation start gate not confirmed'
             batch_state = 'review_required'
             error = row['failure_detail']
             save()

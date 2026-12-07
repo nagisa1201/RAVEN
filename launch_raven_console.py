@@ -999,11 +999,13 @@ class Console:
             self.spawn('DOCKER-' + name, ['docker', 'logs', '--follow', '--since', '1m', name])
         scene = '/isaac-sim/AirStack/simulation/isaac-sim/launch_scripts/' + self.args.env + '_Launch.py'
         offline_kit = ' --/app/extensions/registryEnabled=false' if self.env.get('RAVEN_OFFLINE') == '1' else ''
-        # Kit's global syncLoads already defaults to true. This separate switch
-        # waits per material; it does not replace assets or change render quality.
-        material_sync = self.env.get('RAVEN_PER_MATERIAL_SYNC', '1') == '1'
-        material_flags = ' --/rtx/hydra/perMaterialSyncLoads=true' if material_sync else ''
-        self.recorder.metadata['simulator_execution']['per_material_sync_loads'] = material_sync
+        # rtx.materialdb crashes occur on concurrent Kit task workers. Bound this
+        # pool without changing physics threads, materials, sensors or navigation.
+        kit_workers = int(self.env.get('RAVEN_KIT_WORKERS', '1'))
+        if kit_workers < 1:
+            raise ValueError('RAVEN_KIT_WORKERS must be a positive integer')
+        kit_flags = ' --/plugins/carb.tasking.plugin/threadCount=' + str(kit_workers)
+        self.recorder.metadata['simulator_execution']['kit_task_workers'] = kit_workers
         self.recorder.save()
         isaac_env = {'CUDA_VISIBLE_DEVICES': self.gpu_assignment['sim']['uuid'],
                      'PLAY_SIM_ON_START': 'true', 'RAVEN_HEADLESS': '1' if self.args.low_vram else '0',
@@ -1012,7 +1014,7 @@ class Console:
         self.spawn('ISAAC', self.exec_cmd('isaac-sim',
                    'run_isaac_python ' + shlex.quote(scene) +
                    ' --ext-folder /isaac-sim/.local/share/ov/data/documents/Kit/shared/exts' +
-                   ' --/crashreporter/preserveDump=true' + offline_kit + material_flags,
+                   ' --/crashreporter/preserveDump=true' + offline_kit + kit_flags,
                    isaac_env))
         launch = shlex.join(['ros2', 'launch', self.env.get('ROBOT_LAUNCH_PACKAGE', 'robot_bringup'),
                              self.env.get('ROBOT_LAUNCH_FILE', 'robot.launch.xml')])
