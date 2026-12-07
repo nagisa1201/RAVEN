@@ -138,7 +138,7 @@ from behavior_tree_msgs.msg import BehaviorTreeCommand, BehaviorTreeCommands, St
 from rclpy.qos import qos_profile_sensor_data
 
 class AutoStart:
-    # ACK/synchronization use simulation seconds, matching behavior-tree timers.
+    # Command ACK/arming/synchronization use simulation seconds, matching the FCU.
     # Independent wall watchdogs still bound a paused or dead simulator.
     PREARM_CHECK = 1 << 28
     MAX_ATTEMPTS = 3
@@ -168,7 +168,6 @@ class AutoStart:
         self.attempts = 0
         self.owns_takeoff = False
         self.ever_armed_or_airborne = False
-        self.arm_deadline = None
         self.retry_at = None
         self.last_fcu_warning = ''
         self.seen = {}
@@ -335,7 +334,6 @@ class AutoStart:
         self.owns_takeoff = True
         self.last_fcu_warning = ''
         self.send('Auto Takeoff Commanded')
-        self.arm_deadline = self.sent_at + self.ARM_TIMEOUT
         print('AUTO TAKEOFF attempt %d/%d; waiting for command ACK, then FCU armed=true' %
               (self.attempts, self.MAX_ATTEMPTS), flush=True)
         self.move('ACK_TAKEOFF')
@@ -351,7 +349,7 @@ class AutoStart:
         self.sent_at = time.monotonic()
         self.sent_sim = self.sim_seconds()
         self.ready_since = None
-        print('AUTO arm not confirmed after %.0fs; clearing failed takeoff request (attempt %d/%d); %s%s' %
+        print('AUTO arm not confirmed after %.0f simulation seconds; clearing failed takeoff request (attempt %d/%d); %s%s' %
               (self.ARM_TIMEOUT, self.attempts, self.MAX_ATTEMPTS, self.wait_reason(),
                '; last FCU warning: ' + self.last_fcu_warning if self.last_fcu_warning else ''), flush=True)
         self.move('RESET_TAKEOFF')
@@ -423,7 +421,7 @@ class AutoStart:
                       'for FCU state synchronization; %s' %
                       (self.STATE_SYNC_TIMEOUT, self.state_snapshot()), flush=True)
                 self.move('WAIT_FCU_SYNC')
-            elif now >= self.arm_deadline and self.ground_unarmed():
+            elif self.sim_elapsed(self.sent_sim) >= self.ARM_TIMEOUT and self.ground_unarmed():
                 self.clear_failed_takeoff()
         elif self.phase == 'WAIT_FCU_SYNC':
             if self.fresh('state') and self.values['state'].connected and self.values['state'].armed:

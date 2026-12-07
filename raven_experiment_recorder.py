@@ -327,6 +327,7 @@ class Episode:
         self.tasks = task_sequence(args)
         self.stage = 0
         self.switch_requested_at = None
+        self.switch_requested_sim = None
         self.observation = 'image' if args.comparison or args.method == 'fpv-lvlm' else 'map'
         self.goals, annotation, digest = (goal_loader or load_goals)(args.env, ', '.join(self.tasks), args.pose)
         self.created = now()
@@ -369,6 +370,7 @@ class Episode:
             'required_sensor_streams': list(NAVIGATION_SENSOR_KEYS),
             'local_planner_health_semantics': 'debug heartbeat only; execution is verified separately',
             'flight_link_supervision': dict(disconnect_grace_wall_s=self.link_grace,
+                grace_clock='wall_seconds_excluding_observed_clock_pauses',
                 confirmed_disarm_or_mode_change='immediate failure when connected',
                 scoring_during_unconfirmed_link='no goal arrivals; simulation budget continues',
                 interruptions=[]),
@@ -460,9 +462,11 @@ class Episode:
                 self.finish('flight_state_changed', f'飞控恢复超过 {self.link_grace:g} 秒数据等待窗口')
                 return False
             self.result['flight_link_supervision']['interruptions'][-1].update(
-                recovered=True, duration_wall_s=elapsed, end_sim_s=self.last_sim)
-            self.event_sink('flight_link_recovered', sim_time_s=self.last_sim, duration_wall_s=elapsed)
-            self.emit('EPISODE', f'飞控连接在 {elapsed:.2f}s 内恢复，已确认 armed + OFFBOARD；继续原预算。')
+                recovered=True, duration_wall_s=now-self.link_lost_since,
+                duration_active_wall_s=elapsed, end_sim_s=self.last_sim)
+            self.event_sink('flight_link_recovered', sim_time_s=self.last_sim,
+                            duration_wall_s=now-self.link_lost_since, duration_active_wall_s=elapsed)
+            self.emit('EPISODE', f'飞控连接恢复（扣除仿真暂停后 {elapsed:.2f}s），已确认 armed + OFFBOARD；继续原预算。')
             self.link_lost_since = None
         return True
 
@@ -585,7 +589,7 @@ class Episode:
                     start_sim_s=sim, end_sim_s=None, score_status='running'))
                 self.event_sink('task_revealed', sim_time_s=sim, task=self.tasks[1], stage_index=2)
                 self.save()
-            elif now - self.switch_requested_at > 15:
+            elif sim - self.switch_requested_sim > 15:
                 self.finish('task_switch_timeout', '第二阶段任务未在 /input_prompt 上确认')
                 return
         if stamp != self.last_stamp:
@@ -616,6 +620,7 @@ class Episode:
                     self.save()
             if len(self.tasks) == 2 and self.stage == 0 and self.hits and self.switch_requested_at is None:
                 self.switch_requested_at = now
+                self.switch_requested_sim = sim
                 self.result['task_stages'][0].update(end_sim_s=sim, score_status='first_class_found')
                 self.event_sink('task_switch_requested', sim_time_s=sim, task=self.tasks[1], stage_index=2)
                 if self.task_switch is None:
@@ -647,7 +652,8 @@ class Episode:
         if self.link_lost_since is not None and self.clock_watchdog.elapsed(self.link_lost_since, now) >= self.link_grace:
             self.finish('flight_state_changed', f'飞控失联持续超过 {self.link_grace:g} 秒数据等待窗口')
             return
-        if self.switch_requested_at is not None and self.stage == 0 and now-self.switch_requested_at > 15:
+        if (self.switch_requested_sim is not None and self.stage == 0 and
+                self.last_sim is not None and self.last_sim-self.switch_requested_sim > 15):
             self.finish('task_switch_timeout', '第二阶段任务未在 /input_prompt 上确认')
             return
         if self.started is None:
