@@ -824,6 +824,9 @@ class SessionRecorder:
         source_names = ('raven_experiment_recorder.py', 'launch_raven_console.py', 'run_raven_experiment.sh',
                         'run_raven_comparison.sh', 'RayFronts/rayfronts/behavior_manager.py',
                         'RayFronts/rayfronts/utils.py',
+                        'RayFronts/rayfronts/datasets/ros.py',
+                        'RayFronts/rayfronts/visualizers/base.py',
+                        'RayFronts/rayfronts/mapping_server_rosnode.py',
                         'RayFronts/rayfronts/behaviors/voxel_behavior.py',
                         'RayFronts/rayfronts/behaviors/ray_behavior.py',
                         'RayFronts/rayfronts/behaviors/frontier_behavior.py',
@@ -832,8 +835,14 @@ class SessionRecorder:
                         'RayFronts/rayfronts/vlfm_manager.py', 'RayFronts/run_mapping_server_rosnode.sh',
                         'RayFronts/rayfronts/mapping/semantic_ray_frontiers_map.py',
                         'RayFronts/run_vlfm.sh', 'LVLM/baseline.py', 'LVLM/internvl3.py',
+                        'AirStack/robot/ros_ws/src/autonomy/3_local/b_planners/trajectory_library/src/trajectory_library.cpp',
+                        'AirStack/robot/ros_ws/src/autonomy/3_local/b_planners/trajectory_library/include/trajectory_library/trajectory_library.hpp',
+                        'AirStack/robot/ros_ws/src/autonomy/3_local/c_controls/trajectory_controller/src/trajectory_controller.cpp',
+                        'AirStack/robot/ros_ws/src/autonomy/3_local/b_planners/droan_gl/src/expand.cpp',
                         'AirStack/robot/ros_ws/src/autonomy/3_local/b_planners/droan_gl/src/gl_interface.cpp',
                         'AirStack/robot/ros_ws/src/autonomy/3_local/b_planners/droan_gl/include/droan_gl/gl_interface.hpp',
+                        'AirStack/robot/ros_ws/src/autonomy/3_local/b_planners/droan_gl/shaders/disparity_expand_horizontal.cs',
+                        'AirStack/robot/ros_ws/src/autonomy/3_local/b_planners/droan_gl/shaders/disparity_expand_vertical.cs',
                         'AirStack/robot/ros_ws/src/robot_bringup/launch/sim.launch.xml',
                         'AirStack/simulation/isaac-sim/extensions/PegasusSimulator/extensions/pegasus.simulator/pegasus/simulator/ogn/api/spawn_zed_camera.py',
                         'AirStack/simulation/isaac-sim/extensions/PegasusSimulator/extensions/pegasus.simulator/pegasus/simulator/logic/vehicles/vehicle.py',
@@ -865,7 +874,99 @@ class SessionRecorder:
             physics_and_sensor_settings='physics timestep and sensor dimensions/intrinsics/rates unchanged' if launched_here else 'not_observed',
             provenance='launcher configuration' if launched_here else 'passive observer; runtime flags not inferred')
         self.metadata['module_configuration_source'] = 'source_snapshot.json; actual active mode in events/trajectory'
+        source_text = lambda name: sources.get(name, {}).get('text', '')
+        planner = 'AirStack/robot/ros_ws/src/autonomy/3_local/b_planners/'
+        queue_source = source_text('RayFronts/rayfronts/datasets/ros.py')
+        queue_default = re.search(r'frame_queue_size: int = (\d+)', queue_source)
+        trajectory_source = source_text(planner + 'trajectory_library/src/trajectory_library.cpp')
+        gl_source = source_text(planner + 'droan_gl/src/gl_interface.cpp')
+        self.metadata['reproduction_stability_profile'] = dict(
+            profile_id='reproduction_environment_stability_20261208',
+            validation_status='pending_validation',
+            provenance='source inspection; runtime observations are recorded separately',
+            fixes=dict(
+                nvidia_egl=dict(source_present='EGL_PLATFORM_DEVICE_EXT' in source_text(planner + 'droan_gl/src/gl_interface.cpp'),
+                                runtime_evidence='runtime_observations.planner_gl'),
+                synchronized_frame_queue=dict(source_present='get_nowait()' in queue_source and 'frame_queue_size' in queue_source,
+                    source_default_pending_frames=int(queue_default.group(1)) if queue_default else None,
+                    runtime_evidence='runtime_observations.frame_queue'),
+                trajectory_tf_timestamp=dict(source_present='traj.to_frame(frame_id, traj.get_stamp())' in trajectory_source),
+                empty_depth_visualization_guard=dict(source_present='if mask.any():' in source_text('RayFronts/rayfronts/visualizers/base.py'),
+                    scope='diagnostic depth color image only; mapping depth and similarity math unchanged'),
+                time_aware_trajectory_merge=dict(validation_status='withdrawn_not_active',
+                    source_present='merge_at_time(' in trajectory_source,
+                    note='The lookahead stamp/path-anchor candidate patch was withdrawn; the existing min_time rejection guard remains active'),
+                planner_gpu_binding_and_fault=dict(validation_status='pending_validation',
+                    binding_source_present='PLANNER_GPU_BOUND' in gl_source,
+                    fault_source_present='PLANNER_GPU_FAULT' in gl_source,
+                    runtime_evidence='local_planner_execution; runtime_observations.planner_gl',
+                    scope='Explicit PCI binding and fault termination; origin consistency checks candidate first-point xyz only'),
+                disparity_shader_boundary_guards=dict(validation_status='pending_validation',
+                    scope='Actual output-image bounds and pre-clipped integer loops; valid-pixel formulas and NaN-to-int behavior unchanged',
+                    implementation_evidence='source_snapshot.json: disparity_expand_horizontal.cs and disparity_expand_vertical.cs')))
+        radius = getattr(self.args, 'waypoint_radius', None)
+        self.metadata['experiment_configuration'] = dict(
+            waypoint_radius_m=radius, author_waypoint_radius_m=3.0,
+            waypoint_radius_differs_from_author=(radius != 3.0) if radius is not None else None,
+            macvo_requested=(not self.args.disable_macvo) if launched_here else None,
+            random_walk_requested=self.args.keep_random_walk if launched_here else None,
+            note='Experiment choices, separate from stability fixes; requests are not proof of active processes')
+        self.metadata['simulator_execution']['headless_declared'] = getattr(self.args, 'low_vram', None)
+        self._capture_runtime_observations()
         self.save()
+
+    def _capture_runtime_observations(self):
+        """Read existing logs only; never infer an active backend from a flag."""
+        patterns = {
+            'headless': ('ISAAC', re.compile(r'\[Render\] headless=(True|False), disable_viewport_updates=(True|False)')),
+            'planner_gl': ('ROBOT', re.compile(r'Planner OpenGL: NVIDIA EGL device (\d+)|NVIDIA EGL unavailable; using the desktop OpenGL context')),
+            'frame_queue': ('RAYFRONTS', re.compile(r'\[FrameQueue\] max_pending=(\d+) policy=(\w+) frame_skip=(-?\d+)')),
+        }
+        observed = {}
+        for key, (label, pattern) in patterns.items():
+            evidence = dict(status='not_observed', value=None)
+            for suffix in ('.3', '.2', '.1', ''):
+                path = self.run_dir / (label + '.log' + suffix)
+                try:
+                    with path.open(errors='replace') as log:
+                        for line in log:
+                            line = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', line)
+                            if key == 'planner_gl' and '[expand-' in line:
+                                renderer = re.search(r'\bRenderer:\s+(.+)', line)
+                                binding = re.search(
+                                    r'\bPLANNER_GPU_BOUND requested_pci=(\S+) actual_pci=(\S+) '
+                                    r'render_node=(\S+) renderer=(.+)$', line.rstrip('\r\n'))
+                                if renderer or binding:
+                                    execution = self.metadata.setdefault('local_planner_execution', {})
+                                    if renderer:
+                                        execution.update(opengl_renderer=renderer.group(1).strip())
+                                        execution.setdefault('provenance', 'droan_gl GL_RENDERER output in ROBOT.log')
+                                    if binding:
+                                        execution.update(
+                                            requested_pci=binding.group(1), actual_pci=binding.group(2),
+                                            render_node=binding.group(3), opengl_renderer=binding.group(4).strip())
+                                        execution.setdefault('gpu_binding_provenance', 'PLANNER_GPU_BOUND output in ROBOT.log')
+                                        evidence = dict(status='observed_in_runtime_log',
+                                            value=dict(backend='nvidia_egl', requested_pci=binding.group(1),
+                                                actual_pci=binding.group(2), render_node=binding.group(3)),
+                                            source=path.name, line=line.strip())
+                                        continue
+                            match = pattern.search(line)
+                            if not match:
+                                continue
+                            if key == 'headless':
+                                value = dict(headless=match[1] == 'True', disable_viewport_updates=match[2] == 'True')
+                            elif key == 'planner_gl':
+                                value = dict(backend='nvidia_egl' if match[1] is not None else 'desktop_glfw_fallback',
+                                             device_index=int(match[1]) if match[1] is not None else None)
+                            else:
+                                value = dict(max_pending=int(match[1]), policy=match[2], frame_skip=int(match[3]))
+                            evidence = dict(status='observed_in_runtime_log', value=value,
+                                            source=path.name, line=line.strip())
+                except OSError:
+                    continue
+            observed[key] = evidence
+        self.metadata['runtime_observations'] = observed
 
     def configured_modules(self):
         """Read local declarations only; this is not proof of an attached process's configuration."""
@@ -1037,6 +1138,7 @@ class SessionRecorder:
         for file in self.files.values():
             file.close()
         self.metadata.update(recording_status='closed', ended_at=datetime.datetime.now(datetime.timezone.utc).isoformat())
+        self._capture_runtime_observations()
         self.save()
         with (self.run_dir/'tasks.csv').open('w', newline='') as file:
             identity = {key: self.metadata.get(key) for key in

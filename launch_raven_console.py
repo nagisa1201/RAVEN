@@ -687,6 +687,7 @@ class Console:
         self.events = queue.Queue()
         self.failed = set()
         self.auto_failure = None
+        self.planner_gpu_fault = None
         self.containers = []
         self.stopping = False
         self.last_status = 0.
@@ -779,13 +780,41 @@ class Console:
                 return
             self.emit(label, line)
             if label == 'ROBOT' and '[expand-' in line:
-                renderer = re.search(r'\bRenderer:\s+(.+)', ANSI.sub('', line))
+                clean_line = ANSI.sub('', line).rstrip('\r\n')
+                execution = self.recorder.metadata.setdefault('local_planner_execution', {})
+                renderer = re.search(r'\bRenderer:\s+(.+)', clean_line)
+                binding = re.search(
+                    r'\bPLANNER_GPU_BOUND requested_pci=(\S+) actual_pci=(\S+) '
+                    r'render_node=(\S+) renderer=(.+)$', clean_line)
                 if renderer:
-                    self.recorder.metadata['local_planner_execution'] = {
-                        'opengl_renderer': renderer.group(1).strip(),
-                        'provenance': 'live droan_gl GL_RENDERER output in ROBOT.log',
-                    }
+                    execution.update(
+                        opengl_renderer=renderer.group(1).strip(),
+                        provenance='live droan_gl GL_RENDERER output in ROBOT.log')
+                if binding:
+                    execution.update(
+                        requested_pci=binding.group(1), actual_pci=binding.group(2),
+                        render_node=binding.group(3), opengl_renderer=binding.group(4).strip(),
+                        gpu_binding_provenance='live PLANNER_GPU_BOUND output in ROBOT.log')
+                if renderer or binding:
                     self.recorder.save()
+                if (not self.stopping and self.planner_gpu_fault is None and
+                        re.search(r'\bPLANNER_GPU_FAULT\b', clean_line)):
+                    # Keep the complete first fault in detail: the existing batch retry
+                    # retains this string even when it removes the invalid run directory.
+                    self.planner_gpu_fault = dict(
+                        raw_log=clean_line,
+                        requested_pci=self.gpu_assignment.get('sim', {}).get('pci_bus_id'),
+                        actual_pci=execution.get('actual_pci'),
+                        render_node=execution.get('render_node'))
+                    self.failed.add('ROBOT')
+                    self.recorder.metadata['planner_gpu_fault'] = self.planner_gpu_fault
+                    self.recorder.save()
+                    if self.episode and not self.episode.done:
+                        self.episode.result['planner_gpu_fault'] = self.planner_gpu_fault
+                        self.episode.finish(
+                            'planner_gpu_fault',
+                            json.dumps(self.planner_gpu_fault, ensure_ascii=False,
+                                       separators=(',', ':')))
             if label == 'AUTO' and line.startswith('AUTO_FAILURE ') and not self.stopping:
                 try:
                     self.auto_failure = json.loads(line[len('AUTO_FAILURE '):])
@@ -857,12 +886,13 @@ class Console:
 
     def configure_cuda_devices(self):
         # Placement only: leave model precision, weights and navigation math intact.
-        query = self.run(['nvidia-smi', '--query-gpu=index,uuid,memory.free',
+        query = self.run(['nvidia-smi', '--query-gpu=index,uuid,memory.free,pci.bus_id',
                           '--format=csv,noheader,nounits'], timeout=60)
         devices = []
         for line in query.stdout.splitlines():
-            index, uuid, free = [part.strip() for part in line.split(',')]
-            devices.append(dict(index=int(index), uuid=uuid, free_mib=float(free)))
+            index, uuid, free, pci = [part.strip() for part in line.split(',')]
+            devices.append(dict(index=int(index), uuid=uuid, free_mib=float(free),
+                                pci_bus_id=pci))
         if not devices:
             raise RuntimeError('No NVIDIA GPU reported')
         by_id = {str(d['index']): d for d in devices}
@@ -1024,6 +1054,7 @@ class Console:
         self.spawn('ROBOT', self.exec_cmd(robot,
                    ('' if self.args.skip_build else 'bws && ') + 'sws && exec ' + launch,
                    {'CUDA_VISIBLE_DEVICES': self.gpu_assignment['sim']['uuid'],
+                    'RAVEN_PLANNER_GPU_PCI': self.gpu_assignment['sim']['pci_bus_id'],
                     'RAVEN_ENABLE_MACVO': 'false' if self.args.disable_macvo else 'true',
                     'RAVEN_ENABLE_RANDOM_WALK': 'true' if self.args.keep_random_walk else 'false'}))
         self.emit('SETUP', f'方法={METHODS[self.args.method]}，MACVO={not self.args.disable_macvo}，随机规划器={self.args.keep_random_walk}。')
@@ -1135,7 +1166,7 @@ class Console:
     def monitor(self):
         while True:
             self.pump()
-            if self.auto_failure is not None:
+            if self.planner_gpu_fault is not None or self.auto_failure is not None:
                 return 1
             if self.episode:
                 self.episode.tick()
